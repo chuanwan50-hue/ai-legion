@@ -1202,7 +1202,7 @@ struct FloatingWidgetView: View {
     private var headerBar: some View {
         HStack(spacing: 8) {
             BrandMarkView(size: 21)
-            Text(store.isFloatingCollapsed ? "军团" : "AI 军团 · 开源版")
+            Text("AI军团")
                 .font(.system(size: 14, weight: .bold))
 
             statusDot
@@ -1667,9 +1667,9 @@ struct ManagerWindowView: View {
     private var topHeaderBar: some View {
         HStack(spacing: 12) {
             BrandMarkView(size: 28)
-            Text("AI 军团")
+            Text("AI军团")
                 .font(.system(size: 17, weight: .bold))
-            Text("开源版　/　军团管理")
+            Text("军团管理")
                 .font(.system(size: 13))
                 .foregroundStyle(Theme.textSub)
 
@@ -1966,7 +1966,7 @@ struct ManagerWindowView: View {
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(Theme.blue)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("欢迎使用 AI 军团 · 三步添加第一个成员")
+                    Text("欢迎使用 AI军团 · 三步添加第一个成员")
                         .font(.system(size: 16, weight: .bold))
                     Text("当前名单为空，系统已自动为您打开管理窗口。")
                         .font(.system(size: 13))
@@ -3533,7 +3533,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "AI 军团开源版"
+        win.title = "AI军团"
         win.isOpaque = false
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
@@ -3587,7 +3587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "AI 军团 · 军团管理"
+        win.title = "AI军团 · 军团管理"
         win.minSize = NSSize(width: 780, height: 540)
         win.isReleasedWhenClosed = false
         win.backgroundColor = NSColor(calibratedRed: 0.949, green: 0.961, blue: 0.976, alpha: 1.0)
@@ -3616,7 +3616,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(withTitle: "显示悬浮窗", action: #selector(menuShowFloating), keyEquivalent: "l")
         appMenu.addItem(withTitle: "立即刷新状态", action: #selector(menuRefresh), keyEquivalent: "r")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "退出 AI 军团", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出 AI军团", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
 
         // Edit Menu (essential for native TextField / SecureField / TextEditor shortcuts)

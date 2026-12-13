@@ -19,10 +19,10 @@ python3.12 -B -m unittest discover -v -s tests
 Mac 使用 Apple 芯片机器、命令行开发工具和可迁移的独立 CPython 3.12。此处验证用 uv 管理的独立解释器，不可直接换成依赖宿主动态库的 Python。Windows 目标用 .NET 10 SDK 构建，Python 采用官方 [3.14.5 便携运行环境](https://www.python.org/ftp/python/3.14.5/python-3.14.5-embed-amd64.zip)，脚本会校验其 SHA-256。构建需要访问 NuGet。运行时不依赖开发工具。以下为在 Mac 上执行的命令，目标目录须尚不存在。
 
 ```sh
-python3.12 -B build.py mac ../out/LegionOpen-Mac
-python3.12 -B build.py windows ../out/LegionOpen-Windows ../python-3.14.5-embed-amd64.zip
-python3.12 -B pack.py ../out/LegionOpen-Mac ../out/LegionOpen-Mac.zip
-python3.12 -B pack.py ../out/LegionOpen-Windows ../out/LegionOpen-Windows.zip
+python3.12 -B build.py mac ../out/AI军团-Mac
+python3.12 -B build.py windows ../out/AI军团-Windows ../python-3.14.5-embed-amd64.zip
+python3.12 -B pack.py ../out/AI军团-Mac ../out/AI军团-Mac.zip
+python3.12 -B pack.py ../out/AI军团-Windows ../out/AI军团-Windows.zip
 ```
 
 新建空白用户目录复测时，设 LEGION_HOME 指到未用过的独立绝对目录。它只隔离本版分工和工单，不隔离第三方客户端的登录。真实模型测试需要另行确认任务与费用。Windows 的双击、托盘、进程调用、系统凭据和退出卸载需要从实际 Windows 环境另行验证。

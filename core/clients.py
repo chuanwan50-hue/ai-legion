@@ -265,10 +265,10 @@ def confirm(summary):
         import ctypes
 
         return (
-            ctypes.windll.user32.MessageBoxW(None, summary, "AI 军团 · 确认派单", 0x124)
+            ctypes.windll.user32.MessageBoxW(None, summary, "AI军团 · 确认派单", 0x124)
             == 6
         )
-    script = 'on run argv\ndisplay dialog (item 1 of argv) with title "AI 军团 · 确认派单" buttons {"取消","仅发送本单"} default button "取消" cancel button "取消" giving up after 120\nif gave up of result then error number -128\nend run'
+    script = 'on run argv\ndisplay dialog (item 1 of argv) with title "AI军团 · 确认派单" buttons {"取消","仅发送本单"} default button "取消" cancel button "取消" giving up after 120\nif gave up of result then error number -128\nend run'
     return (
         subprocess.run(
             ["/usr/bin/osascript", "-e", script, "--", summary],

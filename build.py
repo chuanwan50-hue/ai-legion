@@ -18,10 +18,10 @@ def core(dest):
 
 
 def mac():
-    app = root / "LegionOpen.app"
+    app = root / "AI军团.app"
     contents = app / "Contents"
     res = contents / "Resources"
-    exe = contents / "MacOS" / "LegionOpen"
+    exe = contents / "MacOS" / "AI军团"
     exe.parent.mkdir(parents=True)
     run(
         "xcrun",
@@ -37,12 +37,12 @@ def mac():
     )
     res.mkdir()
     info = dict(
-        CFBundleName="LegionOpen",
-        CFBundleDisplayName="AI 军团开源版",
+        CFBundleName="AI军团",
+        CFBundleDisplayName="AI军团",
         CFBundleIdentifier="org.legionopen.desktop",
-        CFBundleShortVersionString="0.1.0",
-        CFBundleVersion="1",
-        CFBundleExecutable="LegionOpen",
+        CFBundleShortVersionString="0.1.1",
+        CFBundleVersion="2",
+        CFBundleExecutable="AI军团",
         CFBundlePackageType="APPL",
         NSHighResolutionCapable=True,
         LSMinimumSystemVersion="14.0",

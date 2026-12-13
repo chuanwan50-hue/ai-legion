@@ -1,22 +1,24 @@
-# AI 军团 · AI Legion
+# AI军团
 
 用一个桌面悬浮窗管理多个 AI 工具。给每个模型分配主导、执行、审稿角色，同一工具里的不同模型可以同时接单。支持 Codex、Claude Code、CodeBuddy、反重力、OpenAI 兼容接口和本地 Ollama。
 
-**[下载 0.1.0 测试版](https://github.com/chuanwan50-hue/ai-legion/releases/tag/v0.1.0)**　·　[从源码构建](BUILD.md)　·　[反馈问题](https://github.com/chuanwan50-hue/ai-legion/issues)
+**[下载 0.1.1 测试版](https://github.com/chuanwan50-hue/ai-legion/releases/tag/v0.1.1)**　·　[从源码构建](BUILD.md)　·　[反馈问题](https://github.com/chuanwan50-hue/ai-legion/issues)
 
 | 平台 | 下载 | 验证情况 |
 | --- | --- | --- |
-| macOS 14+ · Apple 芯片 | [Mac 压缩包](https://github.com/chuanwan50-hue/ai-legion/releases/download/v0.1.0/AI-Legion-0.1.0-Mac.zip) | 已在 Mac 上安装并验证短任务并发。仅本地签名，未公证 |
-| Windows 10/11 · x64 | [Windows 压缩包](https://github.com/chuanwan50-hue/ai-legion/releases/download/v0.1.0/AI-Legion-0.1.0-Windows.zip) | 已交叉编译并检查包内容，尚未在 Windows 实机运行 |
+| macOS 14+ · Apple 芯片 | [Mac 压缩包](https://github.com/chuanwan50-hue/ai-legion/releases/download/v0.1.1/AI-Legion-0.1.1-Mac.zip) | 已在 Mac 上安装并验证短任务并发。仅本地签名，未公证 |
+| Windows 10/11 · x64 | [Windows 压缩包](https://github.com/chuanwan50-hue/ai-legion/releases/download/v0.1.1/AI-Legion-0.1.1-Windows.zip) | 已交叉编译并检查包内容，尚未在 Windows 实机运行 |
 
 ![Mac 版首次启动的成员管理界面](docs/team-mac.png)
 
 使用你自己的工具、账号和额度。提交任务前请核对接收方、材料和可能的费用。反馈问题时请隐去个人路径、账号、密钥和聊天内容。
 
 ## 启动
-- Mac 适用于 Apple 芯片、macOS 14 或更高。解压后运行 LegionOpen.app，也可双击 install.command 将它复制到个人应用程序。仅本地签名，未做苹果公证。已有同名程序时停止，不覆盖。
-- Windows 目标是 Windows 10/11 x64。解压整个目录到 D 或 E 盘，双击 LegionOpen.exe。不要单独拖出 exe。随包带 .NET 和 Python。当前由 Mac 交叉编译，尚未在 Windows 实机验收。
+- Mac 适用于 Apple 芯片、macOS 14 或更高。解压后运行 AI军团.app，也可双击 install.command 将它复制到个人应用程序下的「AI军团（开源版）」文件夹。仅本地签名，未做苹果公证。已有同名程序时停止，不覆盖。
+- Windows 目标是 Windows 10/11 x64。解压整个目录到 D 或 E 盘，双击 AI军团.exe。不要单独拖出 exe。随包带 .NET 和 Python。当前由 Mac 交叉编译，尚未在 Windows 实机验收。
 - 首次显示管理窗口，以后从悬浮窗打开。关闭管理页可继续用悬浮窗。
+
+从 0.1.0 升级时先退出旧应用。新版本沿用原有数据目录，无需重新添加成员。请保留旧程序到验证完成。
 
 ## 让两位成员一起干活
 1. 在「军团管理」选本机工具或「添加成员」。用自己已有的登录，不自动安装。读取名单失败可手填工具认可的模型原名。能列出不代表能用。兼容接口填到 /v1，阿里云百炼请用自己地域对应的通用兼容接口地址。Ollama 填本机服务根地址。只使用允许此类调用的凭据，远程地址要求 HTTPS。接入来源时按需读模型列表，密钥由本机系统凭据库保管。
@@ -30,7 +32,7 @@
 目前面板以文字任务和只读审阅为主，不会接管现有聊天。命令行工具在单独临时目录启动，仍使用原工具的环境和权限，并非系统级隔离。不要传入密钥、隐私材料或不可信任务。兼容接口只发送所填文字，不允许它操作电脑。任务结果保存在本机，保留最近 40 条及未结清工单。预览内容短期保存在本机数据库，未确认的不会发给模型。
 
 ## 从主导客户端发单
-Mac 命令在 LegionOpen.app/Contents/Resources/legion-open。Windows 用同目录 legion-open.cmd。只给自己的主导工具以下指示，把路径换成所在位置。
+Mac 命令在 AI军团.app/Contents/Resources/legion-open。Windows 用同目录 legion-open.cmd。只给自己的主导工具以下指示，把路径换成所在位置。
 
 > 需要分工时，把纯文字任务通过标准输入交给开源版命令 dispatch，读回 JSON 结果，汇总前核对。不要自己批准、换渠道或重试。同一任务只发一次。没有识别到主导环境时让我从管理页派单。
 

@@ -655,7 +655,7 @@ def action(a):
 
 def cli():
     ap = argparse.ArgumentParser(
-        description="AI 军团开源版 · 无参数时从标准输入读取一条 JSON"
+        description="AI军团 · 无参数时从标准输入读取一条 JSON"
     )
     ap.add_argument(
         "op",

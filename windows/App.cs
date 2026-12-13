@@ -1570,7 +1570,7 @@ namespace AiLegion
         {
             _controller = controller;
 
-            Title = "AI 军团 · 悬浮窗";
+            Title = "AI军团 · 悬浮窗";
             Width = 320;
             SizeToContent = System.Windows.SizeToContent.Height;
             Topmost = true;
@@ -1613,10 +1613,9 @@ namespace AiLegion
                 VerticalAlignment = System.Windows.VerticalAlignment.Center
             };
             brandRow.Children.Add(UiTheme.MakeLogoMark(21, 6));
-            var titleText = UiTheme.MakeText("AI 军团", 14.5, System.Windows.FontWeights.Bold);
+            var titleText = UiTheme.MakeText("AI军团", 14.5, System.Windows.FontWeights.Bold);
             titleText.Margin = new System.Windows.Thickness(8, 0, 6, 0);
             brandRow.Children.Add(titleText);
-            brandRow.Children.Add(UiTheme.MakeText("开源版", 12, System.Windows.FontWeights.Normal, UiTheme.Sub));
             System.Windows.Controls.Grid.SetColumn(brandRow, 0);
             headerGrid.Children.Add(brandRow);
 
@@ -2238,7 +2237,7 @@ namespace AiLegion
         {
             _controller = controller;
 
-            Title = "AI 军团 · 成员管理与派单";
+            Title = "AI军团 · 成员管理与派单";
             Width = 1040;
             Height = 780;
             MinWidth = 700;
@@ -2441,10 +2440,10 @@ namespace AiLegion
                 VerticalAlignment = System.Windows.VerticalAlignment.Center
             };
             left.Children.Add(UiTheme.MakeLogoMark(29, 8));
-            var b = UiTheme.MakeText("AI 军团", 17.5, System.Windows.FontWeights.Bold);
+            var b = UiTheme.MakeText("AI军团", 17.5, System.Windows.FontWeights.Bold);
             b.Margin = new System.Windows.Thickness(10, 0, 10, 0);
             left.Children.Add(b);
-            left.Children.Add(UiTheme.MakeText("开源版　/　分工总表与派单管理", 13, System.Windows.FontWeights.Normal, UiTheme.Sub));
+            left.Children.Add(UiTheme.MakeText("分工总表与派单管理", 13, System.Windows.FontWeights.Normal, UiTheme.Sub));
             System.Windows.Controls.Grid.SetColumn(left, 0);
             wrap.Children.Add(left);
 
@@ -2514,7 +2513,7 @@ namespace AiLegion
 
             // 新用户空名单清晰引导卡片
             var guideStack = new System.Windows.Controls.StackPanel();
-            guideStack.Children.Add(UiTheme.MakeText("欢迎使用 AI 军团 · 三步添加第一位成员", 16.5, System.Windows.FontWeights.Bold));
+            guideStack.Children.Add(UiTheme.MakeText("欢迎使用 AI军团 · 三步添加第一位成员", 16.5, System.Windows.FontWeights.Bold));
             var stepsText = UiTheme.MakeText(
                 "1. 点击「＋ 添加第一个成员」，可导入本机已发现的工具、手动指定工具路径、接入 OpenAI 兼容接口（填到 /v1）或本地 Ollama。\n" +
                 "2. 新增成员默认处于停用状态：请在总表中打开「启用」开关，并勾选允许担任的「主导 / 执行 / 审稿」角色。\n" +
@@ -4267,7 +4266,7 @@ namespace AiLegion
 
             _owner.OpenConfirmModal(
                 "移除成员「" + nameCopy + "」？",
-                extra + "仅从 AI 军团名单中移除，不会卸载本机软件或删除原有账号。已开始的工单将继续收尾。",
+                extra + "仅从 AI军团名单中移除，不会卸载本机软件或删除原有账号。已开始的工单将继续收尾。",
                 "确认移除",
                 async () =>
                 {
