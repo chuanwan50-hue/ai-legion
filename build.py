@@ -13,15 +13,25 @@ def run(*args):
 
 def core(dest):
     dest.mkdir()
-    for key in ("clients", "legion", "quota", "agy_quota", "providers"):
+    for name in ("rules.json", "model_profiles.json"):
+        shutil.copyfile(source / "core" / name, dest / name)
+    for key in (
+        "setup_flow",
+        "workshop",
+        "clients",
+        "legion",
+        "quota",
+        "agy_quota",
+        "providers",
+    ):
         shutil.copyfile(source / "core" / (key + ".py"), dest / (key + ".py"))
 
 
 def mac():
-    app = root / "AI军团.app"
+    app = root / "河狸工坊.app"
     contents = app / "Contents"
     res = contents / "Resources"
-    exe = contents / "MacOS" / "AI军团"
+    exe = contents / "MacOS" / "河狸工坊"
     exe.parent.mkdir(parents=True)
     run(
         "xcrun",
@@ -37,12 +47,13 @@ def mac():
     )
     res.mkdir()
     info = dict(
-        CFBundleName="AI军团",
-        CFBundleDisplayName="AI军团",
+        CFBundleIconFile="AppIcon",
+        CFBundleName="河狸工坊",
+        CFBundleDisplayName="河狸工坊",
         CFBundleIdentifier="org.legionopen.desktop",
-        CFBundleShortVersionString="0.1.1",
-        CFBundleVersion="2",
-        CFBundleExecutable="AI军团",
+        CFBundleShortVersionString="0.1.7",
+        CFBundleVersion="8",
+        CFBundleExecutable="河狸工坊",
         CFBundlePackageType="APPL",
         NSHighResolutionCapable=True,
         LSMinimumSystemVersion="14.0",
@@ -50,6 +61,15 @@ def mac():
     )
     with (contents / "Info.plist").open("wb") as f:
         plistlib.dump(info, f)
+    for asset in (
+        "Brand.png",
+        "AppIcon.icns",
+        "Lead.png",
+        "Work.png",
+        "Review.png",
+        "Crew.png",
+    ):
+        shutil.copy2(source / "assets" / asset, res / asset)
     core(res / "core")
     shutil.copy2(source / "mac/legion-open", res)
     shutil.copy2(source / "mac/install.command", root)
@@ -108,19 +128,53 @@ def windows():
     with zipfile.ZipFile(payload) as z:
         z.extractall(root / "runtime")
     shutil.copy2(source / "windows/legion-open.cmd", root)
-    import os
+    import json, os
 
-    ng = P(os.getenv("NUGET_PACKAGES", str(P.home() / ".nuget/packages")))
-    for name in [
-        "microsoft.netcore.app.runtime.win-x64",
-        "microsoft.windowsdesktop.app.runtime.win-x64",
-    ]:
-        runtime = sorted(
-            (ng / name).glob("10.0.*"), key=lambda x: tuple(map(int, x.name.split(".")))
-        )[-1]
-        for notice in runtime.iterdir():
-            if notice.name.upper().startswith(("LICENSE", "THIRD-PARTY-NOTICES")):
-                shutil.copy2(notice, root / (name + "-" + notice.name))
+    deps = root / "河狸工坊.deps.json"
+    if not deps.is_file():
+        raise RuntimeError(f"Missing {deps}")
+    data = json.loads(deps.read_text(encoding="utf-8-sig"))
+    libraries = data.get("libraries") if isinstance(data, dict) else None
+    if not isinstance(libraries, dict):
+        raise RuntimeError(f"Invalid libraries in {deps}")
+    ng = P(os.getenv("NUGET_PACKAGES") or (P.home() / ".nuget/packages"))
+    packs = []
+    for pack in (
+        "runtimepack.Microsoft.NETCore.App.Runtime.win-x64",
+        "runtimepack.Microsoft.WindowsDesktop.App.Runtime.win-x64",
+    ):
+        versions = [
+            k[len(pack) + 1 :]
+            for k in libraries
+            if isinstance(k, str) and k.startswith(pack + "/")
+        ]
+        if (
+            len(versions) != 1
+            or not versions[0]
+            or versions[0] in (".", "..")
+            or any(c in versions[0] for c in "/\\:")
+        ):
+            raise RuntimeError(
+                f"Expected exact version for {pack} in {deps}, got {versions}"
+            )
+        name = pack.removeprefix("runtimepack.").lower()
+        runtime = ng / name / versions[0].lower()
+        if not runtime.is_dir():
+            raise RuntimeError(
+                f"Missing NuGet runtime pack {runtime} for {pack}/{versions[0]}"
+            )
+        notices = sorted(
+            p
+            for p in runtime.iterdir()
+            if p.is_file()
+            and p.name.upper().startswith(("LICENSE", "THIRD-PARTY-NOTICES"))
+        )
+        if not notices:
+            raise RuntimeError(f"No license notices in {runtime}")
+        packs.append((name, notices))
+    for name, notices in packs:
+        for notice in notices:
+            shutil.copy2(notice, root / (name + "-" + notice.name))
     for f in root.glob("*.pdb"):
         f.unlink()
 

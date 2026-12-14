@@ -307,6 +307,7 @@ def _request_json(
     payload: dict[str, Any] | None,
     timeout: float,
     max_bytes: int,
+    on_accept=None,
 ) -> Any:
     headers = {"Accept": "application/json"}
     body: bytes | None = None
@@ -330,6 +331,19 @@ def _request_json(
                 status = resp.getcode()
             if isinstance(status, int) and (status < 200 or status >= 300):
                 raise ValueError(_http_status_error(status))
+            if on_accept is not None and status == 200:
+                # Opt-in gateway extension. A normal HTTP 200 is not proof of acceptance.
+                ref = resp.headers.get("X-Request-Id", "")
+                actual = resp.headers.get("X-Legion-Accepted-Model", "")
+                if (
+                    ref
+                    and actual
+                    and len(ref) <= 160
+                    and len(actual) <= 180
+                    and ref.isprintable()
+                    and actual.isprintable()
+                ):
+                    on_accept(ref, actual)
             raw_bytes = _read_bounded(resp, max_bytes)
     except ValueError:
         raise
@@ -481,7 +495,11 @@ def complete(
     key: str | None,
     model: str,
     prompt: str,
-) -> dict[str, str]:
+    *,
+    probe: bool = False,
+    include_receipt: bool = False,
+    on_accept=None,
+) -> dict[str, Any]:
     """Send a single non-streaming, tool-free completion request.
 
     Returns {"answer": str, "served": str}, where "served" comes strictly from
@@ -501,7 +519,7 @@ def complete(
             "model": clean_model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            "max_tokens": 32 if probe else MAX_OUTPUT_TOKENS,
         }
     else:
         url = f"{base}/api/chat"
@@ -509,7 +527,7 @@ def complete(
             "model": clean_model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
-            "options": {"num_predict": MAX_OUTPUT_TOKENS},
+            "options": {"num_predict": 32 if probe else MAX_OUTPUT_TOKENS},
         }
 
     data = _request_json(
@@ -517,8 +535,9 @@ def complete(
         url=url,
         key=clean_key,
         payload=payload,
-        timeout=COMPLETE_TIMEOUT,
+        timeout=min(COMPLETE_TIMEOUT, 80) if probe else COMPLETE_TIMEOUT,
         max_bytes=MAX_COMPLETE_BYTES,
+        on_accept=on_accept,
     )
     if not isinstance(data, dict):
         raise ValueError("模型响应格式无效")
@@ -530,7 +549,22 @@ def complete(
     )
     if len(answer) > MAX_ANSWER_CHARS:
         raise ValueError("模型输出超出长度上限")
-    return {"answer": answer, "served": _extract_served_model(data)}
+    result = {"answer": answer, "served": _extract_served_model(data)}
+    if include_receipt:
+        ref = data.get("id")
+        if isinstance(ref, str) and 0 < len(ref) <= 160 and ref.isprintable():
+            result["receiptId"] = ref
+        usage = data.get("usage") if kind == "openai" else data
+        if isinstance(usage, dict):
+            keys = (
+                ("prompt_tokens", "completion_tokens")
+                if kind == "openai"
+                else ("prompt_eval_count", "eval_count")
+            )
+            result["usage"] = {
+                k: usage[k] for k in keys if type(usage.get(k)) is int and usage[k] >= 0
+            }
+    return result
 
 
 # ---------------------------------------------------------------------------

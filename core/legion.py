@@ -4,7 +4,7 @@ import argparse, contextlib, hashlib, json, os, re, sqlite3, sys, time, uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import clients, quota
+import clients, quota, setup_flow, workshop
 
 
 def network():
@@ -32,7 +32,7 @@ def uid():
 
 
 def family(model):
-    s = model.lower().split("/")[-1]
+    s = model.lower().removeprefix("custom-local:").split("/")[-1]
     for f, rx in [
         ("gpt", "gpt|o[134]|codex"),
         ("claude", "claude"),
@@ -81,6 +81,10 @@ def expire(d):
     ]:
         if d[name] and d[name] not in [m["id"] for m in visible(d, role)]:
             d[name] = ""
+            if name == "lead":
+                d.pop("leadLaunch", None)
+                d.pop("leadRead", None)
+                d["leadEpoch"] = d.get("leadEpoch", 0) + 1
             if name == "prefer":
                 d.update(previous="", days=0, until=0)
     now = time.time()
@@ -92,7 +96,18 @@ def expire(d):
                 answer="未收到完成回执。请核查实际结果后再决定是否重派。",
             )
     live = {"运行中", "取消中", "待核查"}
-    d["jobs"] = [j for i, j in enumerate(d["jobs"]) if i < 40 or j["status"] in live]
+    referenced = {jid for j in d["jobs"] for jid in j.get("fromJobs", [])}
+    d["jobs"] = [
+        j
+        for i, j in enumerate(d["jobs"])
+        if i < 40
+        or j["status"] in live
+        or j.get("project")
+        or j.get("retryOf")
+        or j.get("retryJob")
+        or j.get("replaces") or j.get("replacedBy") or j["id"] in referenced
+        or workshop.phase(j) in ("待验收", "待返工", "待主导处理")
+    ]
 
 
 @contextlib.contextmanager
@@ -102,8 +117,9 @@ def store():
     db = sqlite3.connect(root / "legion.sqlite3", timeout=6, isolation_level=None)
     try:
         db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
         require(
-            db.execute("PRAGMA user_version").fetchone()[0] in (0, 1),
+            version in (0, 1, 2, 3),
             "数据来自更新的版本，请升级程序",
         )
         db.execute(
@@ -113,7 +129,7 @@ def store():
         if row:
             d = json.loads(row[0])
         else:
-            db.execute("PRAGMA user_version=1")
+            db.execute("PRAGMA user_version=3")
             d = dict(
                 members=[],
                 sources=[],
@@ -127,7 +143,46 @@ def store():
                 tickets=[],
                 rev=0,
             )
+        if version in (1, 2) and row:
+            require(
+                not d.get("batch")
+                and not d.get("unresolved")
+                and not any(busy(j) for j in d["jobs"]),
+                "请先在旧版本结清未完成的工单，再升级",
+            )
+            with contextlib.closing(
+                sqlite3.connect(root / ("team-" + uid() + ".backup"))
+            ) as snapshot:
+                with contextlib.closing(
+                    sqlite3.connect(root / "legion.sqlite3")
+                ) as reader:
+                    reader.backup(snapshot)
+                require(
+                    snapshot.execute("pragma integrity_check").fetchone()[0] == "ok",
+                    "未能备份旧版",
+                )
+            db.execute("PRAGMA user_version=3")
+            d["tickets"] = []
+            d.pop("leadLaunch", None)
+            d.pop("plan", None)
+            d.pop("scan", None)
+            d["notice"] = (
+                "已保留旧分工并备份。使用客户端派单前，请重新选择主导绑定会话。"
+            )
+        d.setdefault("paused", False)
+        d.setdefault("projects", [])
+        if d.get("workshopVersion", 0) < 2:
+            d["workshopVersion"] = 2
+            if d.pop("leadLaunch", None):
+                d["notice"] = "分工与历史已保留。请重新选择主导，加载本版协作指令。"
+            d.pop("leadRead", None)
+            d.pop("plan", None)
+            d["tickets"].clear()
+        setup_flow.recover(sys.modules[__name__], d)
+        was = (d["prefer"], d["until"])
         expire(d)
+        if was != (d["prefer"], d["until"]):
+            setup_flow.invalidate(d)
         yield d
         body = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
         if not row or body != row[0]:
@@ -166,6 +221,13 @@ def discover(a):
     )
 
 
+def target(source, model):
+    canonical = (
+        model.removeprefix("custom-local:") if source["kind"] == "codebuddy" else model
+    )
+    return (source["id"], canonical)
+
+
 def add(d, a):
     model = check_text(a.get("model"), "模型原名", 180)
     name = check_text((a.get("name") or "").strip() or model, "成员名", 180)
@@ -179,7 +241,11 @@ def add(d, a):
         s = next(
             (s for s in d["sources"] if s["kind"] == k and s["endpoint"] == p), None
         )
-        require(not (s and key), "该地址已有连接，请选已有来源，不重复存入密钥")
+        # A new credential gets a separate vault reference. Reuse requires source id.
+        if s and k == "openai" and key:
+            s = None
+        if s and k == "openai" and s.get("secret"):
+            raise ValueError("该地址已绑定账号，请选择已有连接或填写新凭据")
         if not s:
             title = (
                 clients.TOOLS[k][0]
@@ -198,11 +264,20 @@ def add(d, a):
                 secret=bool(key),
             )
             require(not key or k == "openai", "只有兼容接口需要填写密钥")
+            if k == "openai":
+                existing = {r["name"] for r in d["sources"]}
+                index = 2
+                while s["name"] in existing:
+                    s["name"] = f"{title} · 账号 {index}"
+                    index += 1
             d["sources"].append(s)
             if key:
                 network().vault_put(s["id"], key)
     require(
-        not any(x["model"] == model and x["source"] == s["id"] for x in d["members"]),
+        not any(
+            x["source"] == s["id"] and target(s, x["model"]) == target(s, model)
+            for x in d["members"]
+        ),
         "同一来源已经添加过这个模型",
     )
     caps = ["work", "review"]
@@ -235,9 +310,15 @@ def select(d, a):
     require(role, "未知角色")
     if id:
         require(id in [m["id"] for m in visible(d, role)], "请先勾选角色并启用成员")
+    if field == "lead":
+        d.pop("leadLaunch", None)
+        d.pop("leadRead", None)
+        d["leadEpoch"] = d.get("leadEpoch", 0) + 1
     if field == "prefer":
         n = a.get("days", 0) if id else 0
         require(n in (0, 1, 3, 7), "期限只能是长期、1、3 或 7 天")
+        if id == d["prefer"] and n == d["days"]:
+            return {}
         if n and not d["until"]:
             d["previous"] = d["prefer"] if d["prefer"] != id else ""
         if not n:
@@ -264,6 +345,12 @@ def update(d, a):
     if op == "add":
         res = add(d, a)
     elif op == "select":
+        if (
+            a.get("role") == "prefer"
+            and a.get("id") == d["prefer"]
+            and a.get("days", 0) == d["days"]
+        ):
+            return {}
         res = select(d, a)
     elif op == "limit":
         res = by(d, "sources", a["id"])
@@ -271,6 +358,10 @@ def update(d, a):
     elif op in ("edit", "remove"):
         m = by(d, "members", a["id"])
         res = {}
+        if (d.get("lockedRoles") or d.get("draft")) and (
+            op == "remove" or a.get("enabled") is False or "roles" in a
+        ):
+            workshop.protect_member(d, m, a)
         if op == "remove":
             d["members"].remove(m)
             cleanup(d)
@@ -289,8 +380,14 @@ def update(d, a):
             res = m
     else:
         raise ValueError("未知操作")
-    d["rev"] += 1
-    d["tickets"].clear()
+    if op == "select" and a.get("role") in setup_flow.FIELDS:
+        d.pop("selectionMeta", None)
+        d.setdefault("locks", [True] * 3)[setup_flow.FIELDS.index(a["role"])] = bool(
+            a.get("id")
+        )
+        if d.get("lockedRoles"):
+            d.setdefault("smartRoles", {})[a["role"]] = not bool(a.get("id"))
+    setup_flow.invalidate(d)
     expire(d)
     return res
 
@@ -300,28 +397,126 @@ def busy(j):
 
 
 def choose(d, a):
+    require(not d.get("paused"), "已暂停全部新派单，请先恢复使用")
     require(d["lead"], "请在悬浮窗选定一位主导后再派单")
     leader = by(d, "members", d["lead"])
     kind = a.get("kind", "work")
     require(kind in ("work", "review", "critic", "blind"), "任务类型无效")
     requested = a.get("member") or (d["review"] if kind != "work" else "")
+    if (
+        d.get("lockedRoles")
+        and not a.get("member")
+        and not d.get("smartRoles", {}).get("prefer" if kind == "work" else "review")
+    ):
+        requested = d["prefer"] if kind == "work" else d["review"]
+        require(requested, "指定成员已失效，请为本单手动选择替补")
+    use_member = (
+        kind == "work"
+        and not a.get("member")
+        and d.get("policy") == "member"
+        and not d.get("locks", [True] * 3)[1]
+        and not d.get("until")
+        and d["prefer"]
+    )
     pool = visible(d, "work" if kind == "work" else "review")
+    if use_member:
+        primary = by(d, "members", d["prefer"])
+        src = by(d, "sources", primary["source"])
+        if src["kind"] == "agy" and primary["family"] == "gemini":
+            pool = [
+                m
+                for m in pool
+                if m["source"] == src["id"]
+                and m["family"] == "gemini"
+                and (m["id"] == primary["id"] or m.get("lastProbe"))
+            ]
+            requested = ""
+        else:
+            use_member = False
     if requested:
         pool = [m for m in pool if m["id"] == requested]
+    if d.get("lockedRoles"):
+
+        def ready(m):
+            source = by(d, "sources", m["source"])
+            return (
+                m.get("lastProbe")
+                and not m.get("fault")
+                and m.get("probeSig")
+                == setup_flow.fingerprint(source["kind"], source["endpoint"])
+                and quota.remaining(source) != 0
+            )
+
+        require(ready(leader), "主导状态已变化，请先重新验证配置")
+        if not any(ready(m) for m in pool):
+            alternatives = [
+                m["name"]
+                for m in visible(d, "work" if kind == "work" else "review")
+                if ready(m)
+                and (
+                    kind not in ("blind", "critic")
+                    or m["family"]
+                    not in {leader["family"], "unknown"}
+                    | {
+                        family(z)
+                        for z in re.split(r"[,，、;；\s]+", a.get("author", ""))
+                    }
+                )
+            ]
+            raise ValueError(
+                "所选模型已失效或尚未验证。"
+                + (
+                    "可点名 " + alternatives[0] + "，仅切换本单，再预览确认。"
+                    if alternatives
+                    else "暂无已验证替补，请重新配置。"
+                )
+            )
+        pool = [m for m in pool if ready(m)]
     require(pool, "没有符合所选角色的已启用成员")
     if kind in ("blind", "critic"):
-        author = a.get("author", "unknown").strip().lower()
-        if author != "human":
-            author = family(author)
+        authors = {
+            v if v == "human" else family(v)
+            for v in re.split(
+                r"[,，、;；\s]+", a.get("author", "unknown").strip().lower()
+            )
+        }
+        author = "unknown" if "unknown" in authors else "known"
         require(
             "unknown" not in (author, leader["family"]),
             "无法确认主导或作者家族，请补充来源或改为普通审稿",
         )
         pool = [
-            m for m in pool if m["family"] not in (author, leader["family"], "unknown")
+            m
+            for m in pool
+            if m["family"] not in authors | {leader["family"], "unknown"}
         ]
-        require(pool, "排除同家及未知模型后，没有独立审稿人")
+        if not pool:
+            others = [
+                m["name"]
+                for m in visible(d, "review")
+                if m["family"] not in authors | {leader["family"], "unknown"}
+                and (not d.get("lockedRoles") or ready(m))
+            ]
+            raise ValueError(
+                "排除同家及未知模型后，没有符合当前选择的独立审稿人。"
+                + (
+                    "可点名 " + others[0] + " 重新预览，仅换本单。"
+                    if others
+                    else "请保留原稿或另选普通自查。"
+                )
+            )
     active = [j for j in d["jobs"] if busy(j)]
+    if d.get("batch", {}).get("sid"):
+        active.append(dict(member="", source=d["batch"]["sid"], sig="", model=""))
+    if kind != "work" and not requested:
+        sig = digest(kind + "\n" + a.get("prompt", "").strip())
+
+        def route(row):
+            return target(by(d, "sources", row["source"]), row["model"])
+
+        taken = {route(j) for j in active if j["sig"] == sig}
+        pool = [m for m in pool if route(m) not in taken]
+        require(pool, "这份材料已分给所有可用审稿人")
 
     def count(m, key="member"):
         return sum(j[key] == m["id" if key == "member" else "source"] for j in active)
@@ -339,6 +534,9 @@ def choose(d, a):
 
     def tier_cost(m):
         model = m["model"].lower()
+        if use_member:
+            expected = {"light": "hydrogen", "normal": "neon", "heavy": "carbon"}[tier]
+            return 0 if model.startswith("gemini-4-" + expected) else 1
         if tier == "normal" or "gemini-4-" not in model:
             return 1
         expected = "carbon" if tier == "heavy" else "hydrogen"
@@ -347,11 +545,11 @@ def choose(d, a):
     return min(
         pool,
         key=lambda m: (
-            kind == "work" and m["id"] != d["prefer"],
+            kind == "work" and not use_member and m["id"] != d["prefer"],
             tier_cost(m),
             count(m),
             left[m["source"]] is not None and left[m["source"]] <= 5,
-            not m["verified"],
+            not m.get("hasReply", m["verified"]),
             count(m, "source"),
         ),
     )
@@ -361,22 +559,102 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def preview(d, a):
+def preview(d, a, *, retry=False):
+    require(retry or not a.get("retryOf"), "请从原始工单预览返工")
+    require(not a.get("fileAccess") and not a.get("writeAccess"), "当前只支持文字任务")
+    a = dict(a)
+    a["author"] = workshop.linked_authors(sys.modules[__name__], d, a)
+    if a.get("kind") == "blind" and "leadDraft" in a:
+        a["leadDraft"] = workshop.text(a.get("leadDraft"), 24000, "本地留存的主导稿")
+    if a.get("project") and not retry:
+        original = workshop.part_for(sys.modules[__name__], d, a)["prompt"]
+        if not a.get("prompt") or a["prompt"].strip() == original:
+            a["prompt"] = original
+    workshop.check_attempt(sys.modules[__name__], d, a)
     prompt = a.get("prompt", "")
-    require(
-        isinstance(prompt, str) and 0 < len(prompt.strip()) <= 24000,
-        "请输入任务，最多 24000 字",
-    )
+    # Only workshop.action can assemble a retry from a stored request and reply.
+    if retry:
+        require(len(prompt) <= 96000, "返工材料超过 96000 字。原文已保留，可终止本单后分段另派。")
+    else:
+        require(
+            isinstance(prompt, str) and 0 < len(prompt.strip()) <= 24000,
+            "请输入任务，最多 24000 字",
+        )
+    if a.get("kind") == "blind" and a.get("leadDraft"):
+        require(a["leadDraft"] not in prompt, "原始需求含主导稿，请只提交原始背景")
     m = choose(d, a)
     s = by(d, "sources", m["source"])
     k = a.get("kind", "work")
     lead = by(d, "members", d["lead"])
     summary = (
-        f"主导 {lead['name']} → {m['name']}（{s['name']}）\n请求 {m['model']} · 仅此一单，有效期 5 分钟\n"
-        f"连接 {s['endpoint']}\n仅发送输入的文字，在独立临时目录运行，不自动修改项目。"
+        f"主导请求 {lead['name']}（{lead['model']}，实际未核实） → {m['name']}（{s['name']}）\n请求 {m['model']} · 仅此一单，有效期 5 分钟\n"
+        f"连接 {s['endpoint']}\n发送任务文字及适用的工作要求，不自动修改项目。"
         "\n会使用该工具的登录、套餐或余额，费用未知，不承诺免费。不自动换渠道。\n"
-        + prompt[:180]
+        + f"任务正文 {len(prompt)} 字"
     )
+    reason = (
+        "退回原执行者，仅补已记录的缺口"
+        if retry
+        else "本单点名"
+        if a.get("member")
+        else "独立评审"
+        if k in ("blind", "critic")
+        else "按主力连接和任务档位优先选择"
+        if k == "work"
+        and d.get("policy") == "member"
+        and s["kind"] == "agy"
+        and not d.get("locks", [True] * 3)[1]
+        else "按当前分工选择"
+    )
+    summary += "\n" + reason
+    if k == "review":
+        summary += "\n普通审稿，未按独立评审条件排除作者。"
+    if k in ("blind", "critic"):
+        summary += "\n已按登记信息回避主导及作者，实际异构未核实。"
+    if k == "blind":
+        summary += (
+            "\n只发送原始需求，主导稿仅保存在本机。"
+            if a.get("leadDraft")
+            else "\n未提供主导稿，仅作独立出稿。"
+        )
+    if retry:
+        summary += f"\n将发送原要求、上轮交回和本轮缺口。共 {len(prompt)} 字。"
+    parallel = a.get("parallel") is True
+    if parallel:
+        require(k == "work" and a.get("member") and not retry and not a.get("project"),
+                "同文对照仅限单独点名的执行单，计划子项和返工不能重复派发")
+    replaces = a.get("replaceJob", "")
+    if replaces:
+        previous = by(d, "jobs", replaces)
+        require(not parallel and not retry and not a.get("project") and k == "work"
+                and previous["kind"] == "work" and not previous.get("project")
+                and workshop.phase(previous) in ("已终止", "已核查") and not previous.get("replacedBy"),
+                "只能另派已终止或已核查且未补做的普通执行单")
+        require(a.get("member"), "请为补做明确选择成员")
+        summary += f"\n补做原单 {previous['id']}，原接收方 {previous['name']}，本次 {m['name']}。将再次消耗额度。"
+    if a.get("project") and not retry:
+        replaces = workshop.part_for(sys.modules[__name__], d, a)["job"]
+        if replaces:
+            previous = by(d, "jobs", replaces)
+            summary += f"\n另派已收尾的子项。上次接收方 {previous['name']}，本次 {m['name']}。将再次消耗额度。"
+    if replaces and previous.get("retryOf") and workshop.phase(previous) == "已终止":
+        require(m["id"] != previous["member"], "原执行者已返工一次，请点名其他成员另派")
+    if a.get("budget") is not None:
+        raise ValueError("此入口不能保证金额上限，已暂停。请核对费用，不能按未知价格发送。")
+    if (
+        d.get("lockedRoles")
+        and a.get("member")
+        and m["id"] != (d["prefer"] if k == "work" else d["review"])
+    ):
+        summary += "\n本单临时切换，原分工不变。"
+    if k in ("work", "review"):
+        summary += (
+            "\n本单会附带"
+            + ("执行、分配、返工、验收及费用" if k == "work" else "审稿和验收")
+            + "规则，请先确认规则不含私人信息。"
+        )
+    if k == "work" and parallel:
+        summary += "\n同文多人对照。允许把相同内容另交本次点名成员，每单分别消耗额度。"
     output = ""
     if a.get("output"):
         folder = Path(a.get("folder", "")).expanduser()
@@ -393,8 +671,18 @@ def preview(d, a):
         require(not dest.exists() and not dest.is_symlink(), "目标已存在，未覆盖")
         output = str(dest)
         summary += "\n另存新文件 " + output
+    material = outgoing(d, k, prompt)
     t = dict(
         output=output,
+        reason=reason,
+        fromJobs=a.get("fromJobs", []),
+        tier=a.get("tier", "normal"),
+        leadDraft=a.get("leadDraft", "") if k == "blind" else "",
+        project=a.get("project", ""),
+        part=a.get("part", ""),
+        retryOf=a.get("retryOf", ""),
+        parallel=parallel,
+        replaces=replaces,
         id=uid(),
         expires=time.time() + 300,
         member=m["id"],
@@ -405,7 +693,7 @@ def preview(d, a):
         summary=summary,
     )
     d["tickets"] = d["tickets"][-31:] + [t]
-    return dict(ticket=t["id"], summary=summary, member=m["id"])
+    return dict(ticket=t["id"], summary=summary + "\n\n实际发送全文\n" + material, member=m["id"])
 
 
 INSTRUCTIONS = {
@@ -416,15 +704,51 @@ INSTRUCTIONS = {
 }
 
 
+def outgoing(d, kind, prompt):
+    return ("只处理给定文字，不调用工具，不读写文件，不转派任务。" + INSTRUCTIONS[kind]
+            + "\n" + setup_flow.instructions(d, kind) + "\n" + prompt)
+
+
 def run(ticket):
     with store() as d:
         t = next((x for x in d["tickets"] if x["id"] == ticket), None)
         require(t, "请重新预览，确认已用过、过期或成员设置有变化")
+        if t.get("replaces") and not t.get("project"):
+            old = by(d, "jobs", t["replaces"])
+            require(workshop.phase(old) in ("已核查", "已终止") and not old.get("replacedBy"),
+                    "原单已有补做记录，请查看新单")
+            old["replacedBy"] = ticket
         m = choose(d, t)
         s = by(d, "sources", m["source"])
         sig = digest(t["kind"] + "\n" + t["prompt"].strip())
+
+        # Parallel work needs explicit targeting. Never reuse an output slot.
+        def duplicate(other):
+            if other["sig"] != sig:
+                return False
+            if not busy(other):
+                if t["kind"] != "work" or workshop.phase(other) not in (
+                    "待验收", "待返工", "待主导处理", "已返工派出"
+                ):
+                    return False
+                if other.get("retryJob"):
+                    follow = by(d, "jobs", other["retryJob"])
+                    if workshop.phase(follow) in ("已验收", "已终止", "已核查"):
+                        return False
+                    if busy(follow):
+                        return True
+            return (
+                other["status"] in ("待核查", "取消中")
+                or (t["kind"] == "work" and not t.get("parallel"))
+                or other["member"] == m["id"]
+                or (
+                    other["source"] == s["id"]
+                    and target(s, other["model"]) == target(s, m["model"])
+                )
+            )
+
         require(
-            not any(j["sig"] == sig and busy(j) for j in d["jobs"]),
+            not any(duplicate(j) for j in d["jobs"]),
             "相同工单正在执行或待核查",
         )
         output = t.get("output", "")
@@ -439,10 +763,20 @@ def run(ticket):
         d["tickets"].remove(t)
         job = dict(
             output=output,
-            id=uid(),
+            fromJobs=t.get("fromJobs", []),
+            replaces=t.get("replaces", ""),
+            comparison=t.get("parallel", False),
+            preferred=d["prefer"] if t["kind"] == "work" else d["review"],
+            sourceName=s["name"],
+            policy=d.get("policy", "tested"),
+            profile=d.get("selectionMeta", {}).get("profile", ""),
+            id=t["id"],
             name=m["name"],
             member=m["id"],
             lead=t["lead"],
+            leadEpoch=d.get("leadEpoch", 0),
+            leadModel=by(d, "members", t["lead"])["model"],
+            author=t.get("author", "unknown"),
             model=m["model"],
             source=s["id"],
             sig=sig,
@@ -453,48 +787,106 @@ def run(ticket):
             deadline=time.time() + 540,
             served="",
         )
+        workshop.register(sys.modules[__name__], d, t, job)
         d["jobs"].insert(0, job)
+
+    def record_acceptance(reference, actual_model):
+        # An explicit provider acknowledgement is stronger than HTTP success or PID.
+        if not reference or not actual_model:
+            return
+        with store() as team:
+            current = by(team, "jobs", job["id"])
+            if current["status"] != "运行中" or current.get("takenAt"):
+                return
+            if actual_model not in (m["model"], m["model"].rsplit("/", 1)[-1]):
+                current.update(acceptanceConflict=actual_model, acceptanceRef=reference)
+                return
+            current.update(
+                takenAt=time.time(), acceptanceRef=reference, served=actual_model
+            )
 
     def stopping():
         with store() as team:
             return by(team, "jobs", job["id"])["status"] != "运行中"
 
-    msg = (
-        "只处理给定文字，不调用工具，不读写文件，不转派任务。"
-        + INSTRUCTIONS[t["kind"]]
-        + "\n"
-        + t["prompt"]
-    )
+    msg = outgoing(d, t["kind"], t["prompt"])
     served = ""
+    result = {}
     try:
         if s["kind"] in clients.TOOLS:
             result = clients.call(s["kind"], s["endpoint"], m["model"], msg, stopping)
         else:
             result = network().complete(
-                s["kind"], s["endpoint"], read_key(s), m["model"], msg
+                s["kind"],
+                s["endpoint"],
+                read_key(s),
+                m["model"],
+                msg,
+                include_receipt=True,
+                on_accept=record_acceptance,
             )
         answer = result["answer"]
         require(isinstance(answer, str) and answer.strip(), "没有文字回执")
         served = result.get("served") or ""
         status = "已完成"
-        if (
-            served
-            and family(served) != m["family"]
-            and job["kind"] in ("blind", "critic")
+        if job["kind"] in ("critic", "blind"):
+            status = "异构未核实"
+        precise = (
+            s["kind"] == "codebuddy"
+            and m["model"].removeprefix("custom-local:") in setup_flow.PROFILE["models"]
+        )
+        if served and (
+            (precise and not setup_flow.matches_buddy(m["model"], served))
+            or (m["family"] != "unknown" and family(served) != m["family"])
         ):
             status = "待核查"
-            answer = "服务返回的模型家族与预期不符，不能确认异构。\n" + answer
+            answer = "服务返回的型号与请求不符，请核查实际接收方。\n" + answer
     except Exception as e:
         status = "待核查"
         answer = (
             str(e)[:240] if type(e) == ValueError else "连接中断或超时"
         ) + "。请核查服务端记录，不会自动重派。"
     with store() as d:
+        if status == "待核查" and d.get("lockedRoles"):
+            for member in d["members"]:
+                if member["id"] == m["id"] and member.get("lastProbe") == m.get(
+                    "lastProbe"
+                ):
+                    member["fault"] = True
+                    d["notice"] = (
+                        member["name"]
+                        + " 上次请求没有可靠结果。请先核查，再重新验证或点名其他成员。"
+                    )
         j = by(d, "jobs", job["id"])
+        if j["status"] not in ("运行中", "取消中"):
+            require(
+                status in workshop.RETURNED, "工单已过期，请核查原请求，不会自动重发"
+            )
+            j.setdefault(
+                "lateReply", dict(receivedAt=time.time(), answer=answer, served=served)
+            )
+            return dict(
+                id=j["id"], status=j["status"], answer=j["answer"], served=j["served"]
+            )
+        if j.get("acceptanceConflict"):
+            status = "待核查"
+            answer = "接单型号与预览不符，请核查。\n" + answer
+        if j.get("takenAt"):
+            if served and served != j["served"]:
+                status = "待核查"
+                answer = "接单型号与交回型号不一致，请核查。\n" + answer
+            if not served:
+                served = j["served"]
+            if family(served) != m["family"]:
+                status = "待核查"
         if j["status"] == "取消中":
+            if status in workshop.RETURNED:
+                j["lateReply"] = dict(
+                    answer=answer, served=served, receivedAt=time.time()
+                )
             status = "待核查"
             answer = "已停止接收结果，服务端可能已执行或计费。请核查后结单。"
-        if status == "已完成" and output:
+        if status in ("已完成", "异构未核实") and output:
             try:
                 dest = Path(output)
                 require(dest.parent.resolve() == dest.parent, "工作目录已被替换")
@@ -503,25 +895,87 @@ def run(ticket):
             except (OSError, ValueError):
                 status = "待核查"
                 answer = "未写入指定文件。请检查路径或同名文件。\n" + answer
-        j.update(answer=answer[:100000], status=status, end=time.time(), served=served)
-        if status == "已完成":
+        j.update(answer=answer, status=status, end=time.time(), served=served)
+        if isinstance(result, dict):
+            j["receiptId"] = result.get("receiptId", "")
+            j["usage"] = result.get("usage", {})
+        if status in ("已完成", "异构未核实"):
+            j["receivedAt"] = j["end"]
+            j["receipt"] = digest(answer)
             for x in d["members"]:
                 if x["id"] == m["id"]:
-                    x["verified"] = True
+                    x["hasReply"] = True
+                    x["verified"] = (
+                        bool(served)
+                        and m["family"] != "unknown"
+                        and family(served) == m["family"]
+                    )
         cleanup(d)
-    require(status == "已完成", answer[:260])
-    return dict(id=job["id"], answer=answer, served=served)
+    require(status in ("已完成", "异构未核实"), answer[:260])
+    return dict(id=job["id"], answer=answer, served=served, status=status)
+
+
+LEAD_WRITES = {"create_project", "assess", "accept_project", "retry_preview"}
+LEAD_HELP = (
+    "先用 state 回读当前成员、项目和回复。下列命令使用同一入口。"
+    "create_project 从标准输入读 JSON {title,parts:[{title,prompt}]}，只创建计划。"
+    "dispatch --project 计划编号 --part 子项编号 从标准输入读原要求，用户逐单确认。"
+    "独立文字单用 dispatch，按需加 --member 成员编号。补做已收尾单用 --replace-job 原编号并点名。"
+    "同文对照需明确授权并加 --parallel。"
+    "用户要求硬预算时用 --budget 金额，此版本无法保证上限会暂停，不能省略。"
+    "普通 review 是自查。双盲或挑刺必须使用面板，不能降级为普通审稿充数。"
+    "assess 从标准输入读 JSON {id,receipt,decision,evidence}，receipt 必须取自刚核对的 state.jobs。"
+    "decision 可用 accept 或 rework，补核通过用 approve，终止用 stop。"
+    "retry_preview --id 工单编号只预览；dispatch_retry --id 工单编号再经用户确认。"
+    "accept_project 读取 JSON {id,deliverable,evidence,sources:[{job,receipt}]}，"
+    "正文与核对依据分开，sources 按子单顺序使用 state.projects 内的 mergeSources。"
+    "禁止使用 run 代替用户确认。配置、分工或规则改变后重新读 guidance。"
+)
+
+
+def require_lead(d, *, reading=False):
+    require(d.get("leadLaunch") and os.getenv("LEGION_LAUNCH") == d["leadLaunch"],
+            "本会话未绑定当前主导，请从新主导会话或面板操作")
+    m = by(d, "members", d["lead"])
+    kind = by(d, "sources", m["source"])["kind"]
+    origin = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID",
+              "codebuddy": "CODEBUDDY_SESSION_ID", "agy": "ANTIGRAVITY_AGENT"}
+    session = os.getenv(origin.get(kind, "_UNBOUND_"))
+    require(session, "未识别到当前主导客户端，请使用面板操作")
+    stamp = [d.get("leadEpoch", 0), d["rev"], digest(session)]
+    if reading:
+        d["leadRead"] = stamp
+    else:
+        require(d.get("leadRead") == stamp, "请先运行 guidance 读取当前规则与分工版本")
 
 
 def action(a):
     require(a.get("v") == 1, "界面版本不匹配")
     op = a.get("op")
+    require(not os.getenv("LEGION_WORKER"), "执行会话不能调度、改设置或自行验收")
+    if op == "guidance":
+        with store() as d:
+            if os.getenv("LEGION_LAUNCH"):
+                require_lead(d, reading=True)
+            pending = [dict(id=j["id"], phase=workshop.phase(j)) for j in d["jobs"]
+                       if busy(j) or workshop.phase(j) in ("待验收", "待返工", "待主导处理")]
+            plans = [dict(id=p["id"], unsent=[x["id"] for x in p["parts"] if not x["job"]])
+                     for p in d.get("projects", []) if not p.get("evidence")]
+            return {"pending": pending, "plans": plans,
+                    "groups": setup_flow.settings(d)["groups"], "rev": d["rev"],
+                    "leadEpoch": d.get("leadEpoch", 0), "usage": LEAD_HELP}
+    if os.getenv("LEGION_LAUNCH") and op not in LEAD_WRITES | {"state", "dispatch", "dispatch_retry"}:
+        raise ValueError("主导会话不能自行批准发单、修改设置或结清待核查任务")
+    if op in setup_flow.OPS:
+        return setup_flow.action(sys.modules[__name__], a)
     if op == "run":
         return run(a["ticket"])
     if op == "discover":
         return discover(a)
     if op == "refresh":
         with store() as d:
+            if d.get("paused"):
+                return {}
             active = {x["source"] for x in d["members"] if x["enabled"]}
             sources = [
                 s["id"]
@@ -547,27 +1001,27 @@ def action(a):
                     quota=value, remaining=remaining, checked=time.time()
                 )
         return action({"v": 1, "op": "state"})
-    if op == "dispatch":
+    if op in ("dispatch", "dispatch_retry"):
         with store() as d:
-            m = by(d, "members", d["lead"])
-            k = by(d, "sources", m["source"])["kind"]
-            origin = {
-                "codex": "CODEX_THREAD_ID",
-                "claude": "CLAUDE_CODE_SESSION_ID",
-                "codebuddy": "CODEBUDDY_SESSION_ID",
-                "agy": "ANTIGRAVITY_AGENT",
-            }
-            require(
-                os.getenv(origin.get(k, "_UNBOUND_")),
-                "未识别到当前主导客户端。请使用面板确认派单",
-            )
-            require(
-                a.get("kind") not in ("critic", "blind"),
-                "客户端实际模型未确认，请通过面板核对家族并审稿",
-            )
-            info = preview(d, a)
-        require(clients.confirm(info["summary"]), "没有授权，本单未发送")
-        return run(info["ticket"])
+            require(not d["paused"], "已暂停全部新派单")
+            require_lead(d)
+            require(not a.get("output") and not a.get("folder"), "受管主导只交回文字，另存文件请由本机用户操作")
+            require(a.get("kind") not in ("critic", "blind"),
+                    "客户端实际模型未确认，请通过面板核对家族并审稿")
+            if op == "dispatch_retry":
+                require(a.get("budget") is None, "此入口不能保证金额上限，返工未发送")
+                info = workshop.action(sys.modules[__name__], d, dict(op="retry_preview", id=a.get("id")))
+            else:
+                info = preview(d, a)
+        confirmed = False
+        try:
+            confirmed = clients.confirm(info["summary"])
+            require(confirmed, "没有授权，本单未发送")
+            return run(info["ticket"])
+        finally:
+            if not confirmed:
+                with store() as d:
+                    d["tickets"] = [t for t in d["tickets"] if t["id"] != info["ticket"]]
     if op == "restore":
         token = a.get("id", "")
         require(re.fullmatch("[0-9a-f]{32}", token or ""), "需要指定本版备份编号")
@@ -578,7 +1032,7 @@ def action(a):
         ) as r:
             require(
                 r.execute("pragma integrity_check").fetchone()[0] == "ok"
-                and r.execute("pragma user_version").fetchone()[0] == 1,
+                and r.execute("pragma user_version").fetchone()[0] in (1, 2, 3),
                 "备份损坏或版本不兼容",
             )
             saved = json.loads(
@@ -586,19 +1040,42 @@ def action(a):
             )
         require(not any(busy(j) for j in saved["jobs"]), "备份里有未结清的工单")
         with store() as d:
-            require(not any(busy(j) for j in d["jobs"]), "请先核查未完成的任务")
+            require(
+                not any(
+                    busy(j) or workshop.phase(j) in ("待验收", "待返工", "待主导处理")
+                    for j in d["jobs"]
+                ),
+                "请先核查未完成的任务并完成验收",
+            )
             require(
                 {x["id"] for x in d["sources"] if x["secret"]}
                 == {x["id"] for x in saved["sources"] if x["secret"]},
                 "密钥来源已变更，请手动重新连接",
             )
-            saved.update(tickets=[], lead="", jobs=d["jobs"], rev=d["rev"] + 1)
+            require(not d.get("batch") and not saved.get("batch"), "请先核查验证状态")
+            saved["leadEpoch"] = max(d.get("leadEpoch", 0), saved.get("leadEpoch", 0)) + 1
+            for k in ("leadLaunch", "leadRead", "plan", "scan"):
+                saved.pop(k, None)
+            saved["paused"] = d["paused"] or saved.get("paused", False)
+            saved.update(
+                tickets=[],
+                lead="",
+                jobs=d["jobs"],
+                projects=d["projects"],
+                rev=d["rev"] + 1,
+            )
             d.clear()
             d.update(saved)
+            for member in d["members"]:
+                for key in ("probeSig", "lastProbe", "session"):
+                    member.pop(key, None)
         return {}
     if op == "backup":
         with store() as d:
-            require(not any(busy(j) for j in d["jobs"]), "有进行中或待核查工单")
+            require(
+                not d.get("batch") and not any(busy(j) for j in d["jobs"]),
+                "有进行中或待核查工单",
+            )
         target = home() / ("team-" + uid() + ".backup")
         with (
             contextlib.closing(sqlite3.connect(home() / "legion.sqlite3")) as db,
@@ -613,20 +1090,70 @@ def action(a):
     if op == "select" and a.get("role") == "lead" and a.get("id"):
         with store() as d:
             m = by(d, "members", a["id"])
+            require(not d["paused"], "请先恢复使用")
+            require(not d.get("batch"), "请等待当前验证完成")
             require(m in visible(d, "lead"), "该成员不能主导")
             s = by(d, "sources", m["source"])
             rev = d["rev"]
+            routine = s["kind"] == "agy" and d.get("routineOps") is True
         try:
-            clients.activate(s["kind"], s["endpoint"])
+            launch = uid()
+            clients.activate(s["kind"], s["endpoint"], m["model"], launch, home(), routine)
         except Exception:
             raise ValueError("打开客户端失败，已保留原主导")
         with store() as d:
             require(rev == d["rev"], "设置刚被修改，请重选")
-            return update(d, a)
+            update(d, a)
+            d["leadLaunch"] = launch
+            return {"requested": m["model"], "verified": False}
     if op == "state":
         tools = clients.scan()
         with store() as d:
-            payload = {**{k: v for k, v in d.items() if k != "tickets"}, "tools": tools}
+            payload = {
+                **{
+                    k: v
+                    for k, v in d.items()
+                    if k
+                    not in (
+                        "tickets",
+                        "leadLaunch",
+                        "leadRead",
+                        "rules",
+                        "plan",
+                        "scan",
+                        "batch",
+                        "draft",
+                        "unresolved",
+                    )
+                },
+                "tools": tools,
+                "localView": a.get("localView") is True,
+            }
+        # Never relabel old responses as verified just because an answer exists.
+        payload["jobs"] = [
+            dict(j, status="异构未核实")
+            if j["kind"] in ("critic", "blind") and j["status"] == "已完成"
+            else j
+            for j in d["jobs"]
+        ]
+        for m in payload["members"]:
+            m["hasReply"] = bool(
+                m.get("hasReply")
+                or m["verified"]
+                or any(
+                    j["member"] == m["id"] and j["status"] in ("已完成", "异构未核实")
+                    for j in d["jobs"]
+                )
+            )
+            # Old builds used verified for any receipt. Keep that only as hasReply.
+            m["verified"] = any(
+                j.get("served")
+                and j["status"] in workshop.RETURNED
+                and j["member"] == m["id"]
+                and family(j["served"]) == m["family"]
+                and m["family"] != "unknown"
+                for j in d["jobs"]
+            )
         payload["sources"] = [
             dict(
                 s,
@@ -636,8 +1163,27 @@ def action(a):
             )
             for s in d["sources"]
         ]
-        return payload
+        return workshop.present(d, payload)
     with store() as d:
+        if os.getenv("LEGION_LAUNCH") and op in LEAD_WRITES:
+            require_lead(d)
+        if op in LEAD_WRITES and "rev" in a:
+            require(a["rev"] == d["rev"], "规则或分工已变化，请重新核对")
+        if op in ("assess", "accept_project", "create_project"):
+            if a.get("lead"):
+                require(a["lead"] == d["lead"], "主导已变更，请刷新后重新核对")
+            if "leadEpoch" in a:
+                require(
+                    a["leadEpoch"] == d.get("leadEpoch", 0), "主导会话已交权，请刷新"
+                )
+            if op != "create_project":
+                require(d["lead"], "需要当前主导核对后验收")
+        if op in workshop.OPS:
+            result = workshop.action(sys.modules[__name__], d, a)
+            if op == "retry_preview" and os.getenv("LEGION_LAUNCH"):
+                token = result.pop("ticket")
+                d["tickets"] = [t for t in d["tickets"] if t["id"] != token]
+            return result
         if op == "preview":
             return preview(d, a)
         if op in ("cancel", "resolve"):
@@ -648,25 +1194,43 @@ def action(a):
             else:
                 require(j["status"] == "待核查", "仅可结清待核查任务")
                 j["status"] = "已核查"
+                j["resolvedAt"] = time.time()
+                if j.get("probe"):
+                    d["notice"] = "验证记录已核查。可重新预览，未自动重试。"
                 cleanup(d)
             return {}
+        require(not d.get("batch"), "验证中，请稍后更改成员")
         return update(d, a)
+
+
+def read_request():
+    # 100 parts, including non-BMP characters encoded as JSON surrogate pairs.
+    limit = 32 * 1024 * 1024
+    text = sys.stdin.read(limit + 1)
+    require(len(text) <= limit, "请求过长，请拆分后重试")
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise ValueError("请求格式不完整，请核对 JSON 内容") from None
 
 
 def cli():
     ap = argparse.ArgumentParser(
-        description="AI军团 · 无参数时从标准输入读取一条 JSON"
+        description="河狸工坊 · 无参数时从标准输入读取一条 JSON"
     )
     ap.add_argument(
         "op",
         choices=[
             "state",
+            "guidance",
             "preview",
             "run",
             "cancel",
             "resolve",
             "backup",
             "dispatch",
+            "dispatch_retry",
+            *sorted(LEAD_WRITES),
             "quota",
             "restore",
         ],
@@ -677,9 +1241,22 @@ def cli():
     ap.add_argument("--author", default="unknown")
     ap.add_argument("--tier", choices=["normal", "light", "heavy"], default="normal")
     ap.add_argument("--member", default="")
+    ap.add_argument("--project", default="")
+    ap.add_argument("--part", default="")
+    ap.add_argument(
+        "--parallel", action="store_true", help="明确点名其他成员并行处理相同文字"
+    )
+    ap.add_argument("--replace-job", dest="replaceJob", default="", help="已核查或已终止的独立执行单编号")
+    ap.add_argument("--budget", help="要求硬预算时暂停，不向费用未知的入口发送")
     ap.add_argument("--ticket")
     ap.add_argument("--id")
     args = vars(ap.parse_args())
+    if args["op"] in LEAD_WRITES | {"dispatch_retry"}:
+        require(os.getenv("LEGION_LAUNCH"), "此命令需要绑定的主导窗口")
+    if args["op"] in ("create_project", "assess", "accept_project"):
+        body = read_request()
+        require(isinstance(body, dict), "请用 JSON 对象提交")
+        return dict(body, op=args["op"], v=1)
     if args["op"] in ("preview", "dispatch"):
         args["prompt"] = sys.stdin.read(24001)
     return dict(v=1, **args)
@@ -691,7 +1268,7 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stdin.reconfigure(encoding="utf-8-sig")
     try:
-        q = cli() if len(sys.argv) > 1 else json.loads(sys.stdin.read(256000))
+        q = cli() if len(sys.argv) > 1 else read_request()
         data = action(q)
         print(json.dumps(dict(ok=True, data=data), ensure_ascii=False))
     except Exception as exc:

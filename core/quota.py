@@ -46,8 +46,13 @@ def cached(provider):
 def display(s, members):
     if s["kind"] == "codex":
         return cached("codex")
-    if s["kind"] == "codebuddy" and all(
-        m["model"].startswith("workbuddy/") for m in members
+    if (
+        s["kind"] == "codebuddy"
+        and members
+        and all(
+            m["model"].removeprefix("custom-local:").startswith("workbuddy/")
+            for m in members
+        )
     ):
         return cached("workbuddy")
     if s.get("checked", 0) > time.time() - 14400:

@@ -9,10 +9,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def response(self, obj):
+    def response(self, obj, ack=False):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        if ack:
+            self.send_header("X-Request-Id", "local-4298")
+            self.send_header("X-Legion-Accepted-Model", "qwen:mini")
         self.end_headers()
+        if ack:
+            self.wfile.flush()
+            self.server.release.wait(6)
         self.wfile.write(json.dumps(obj).encode())
 
     def do_GET(self):
@@ -42,7 +48,10 @@ class Handler(BaseHTTPRequestHandler):
                 }
             )
         elif self.path == "/api/chat":
-            self.response({"model": body["model"], "message": {"content": "本地回执"}})
+            self.response(
+                {"model": body["model"], "message": {"content": "本地回执"}},
+                ack=hasattr(self.server, "release"),
+            )
         else:
             self.send_error(404)
 
@@ -145,3 +154,25 @@ class Integration(unittest.TestCase):
         self.req("edit", id=x["id"], enabled=True)
         t = self.req("preview", member=x["id"], prompt="你好")
         self.assertEqual(self.req("run", ticket=t["ticket"])["answer"], "本地回执")
+        self.assertNotIn("takenAt", self.req("state")["jobs"][0])
+        self.server.release = threading.Event()
+        ticket = self.req("preview", member=x["id"], prompt="核对接单")["ticket"]
+        job = self.start("run", ticket=ticket)
+        try:
+            import time
+
+            for _ in range(30):
+                row = self.req("state")["jobs"][0]
+                if row["id"] == ticket and row["phase"] == "已接单":
+                    break
+                time.sleep(0.04)
+            self.assertEqual(row["phase"], "已接单")
+            self.assertEqual(row["acceptanceRef"], "local-4298")
+            self.assertEqual(row["served"], "qwen:mini")
+            self.assertNotIn("receivedAt", row)
+        finally:
+            self.server.release.set()
+            self.finish(job)
+        row = self.req("state")["jobs"][0]
+        self.assertEqual(row["phase"], "待验收")
+        self.assertLessEqual(row["takenAt"], row["receivedAt"])

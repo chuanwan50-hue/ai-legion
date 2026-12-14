@@ -1,0 +1,9 @@
+{
+  "version": "workbuddy-dev-20261214",
+  "kind": "codebuddy",
+  "models": ["workbuddy/deepseek-v4.1-flash", "workbuddy/kimi-k3-1", "workbuddy/glm-5.3-flash"],
+  "roles": ["主导", "执行", "挑刺"],
+  "names": ["DeepSeek V4.1 Flash", "Kimi K3", "智谱 GLM-5.3 Flash"],
+  "scores": [100, 100, 97],
+  "scope": "巴迪九单 · 2026-12-14 开发任务样本，每个型号每岗仅一题。仅供推荐，当前连接及实际型号另行核实。"
+}

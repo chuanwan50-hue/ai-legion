@@ -4,14 +4,23 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <AssemblyName>AI军团</AssemblyName>
-    <Product>AI军团</Product>
-    <Title>AI军团</Title>
+    <AssemblyName>河狸工坊</AssemblyName>
+    <ApplicationIcon>../assets/AppIcon.ico</ApplicationIcon>
+    <Product>河狸工坊</Product>
+    <Title>河狸工坊</Title>
     <RootNamespace>AiLegion</RootNamespace>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <DebugType>none</DebugType>
-    <Version>0.1.1</Version>
+    <Version>0.1.7</Version>
     <InvariantGlobalization>false</InvariantGlobalization>
   </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="../assets/Brand.png" Link="Brand.png" />
+    <Resource Include="../assets/AppIcon.ico" Link="AppIcon.ico" />
+    <Resource Include="../assets/Lead.png" Link="Lead.png" />
+    <Resource Include="../assets/Work.png" Link="Work.png" />
+    <Resource Include="../assets/Review.png" Link="Review.png" />
+    <Resource Include="../assets/Crew.png" Link="Crew.png" />
+  </ItemGroup>
 </Project>
