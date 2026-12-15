@@ -1,5 +1,8 @@
 #!/bin/sh
 set -eu
 base=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+if [ -f "$base/test-channel" ]; then
+    export LEGION_HOME="${LEGION_HOME:-$HOME/Library/Application Support/LegionOpen-Test}"
+fi
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 exec "$base/runtime/bin/python3.12" -IB "$base/core/legion.py" "$@"

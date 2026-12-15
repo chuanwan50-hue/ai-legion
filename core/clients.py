@@ -1,7 +1,8 @@
 """Local tools. Discovery never launches an executable."""
 
 from pathlib import Path
-import json, os, shutil, subprocess, re, signal, tempfile, time, sys, shlex
+import contextlib, errno
+import ctypes, hashlib, hmac, json, os, re, secrets, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 
 TOOLS = {
     "codex": ("Codex", "https://openai.com/codex/"),
@@ -28,15 +29,172 @@ def paths():
     ]
 
 
+_UNSAFE_FOLDERS = {"desktop", "documents", "downloads"}
+
+
+def _is_unsafe_cwd(path):
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        return True
+    return bool({p.lower() for p in resolved.parts} & _UNSAFE_FOLDERS)
+
+
+def _is_dir(path):
+    try:
+        return Path(path).is_dir()
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def safe_cwd():
+    base = None
+    candidates = [tempfile.gettempdir()]
+    if WIN:
+        for key in ("LOCALAPPDATA", "SystemRoot"):
+            val = os.getenv(key)
+            if val:
+                candidates.append(
+                    str(Path(val) / "Temp") if key == "SystemRoot" else val
+                )
+    else:
+        candidates.extend(["/private/tmp", "/tmp", "/var/tmp"])
+    for raw in candidates:
+        if raw and Path(raw).is_absolute() and _is_dir(raw) and not _is_unsafe_cwd(raw):
+            base = str(Path(raw))
+            break
+    with tempfile.TemporaryDirectory(prefix="probe-", dir=base) as td:
+        yield td
+
+
+class PermissionDeniedError(PermissionError):
+    def __init__(self, reason="", code=errno.EACCES):
+        text = reason or "底层权限被系统拒绝，已暂停后台刷新；授权后可手动重试"
+        super().__init__(code, text)
+        self.reason = text
+
+
+def is_permission_denied(exc):
+    if isinstance(exc, PermissionDeniedError):
+        return True
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            subprocess.TimeoutExpired,
+            ConnectionError,
+            FileNotFoundError,
+            FileExistsError,
+            IsADirectoryError,
+            NotADirectoryError,
+            ProcessLookupError,
+        ),
+    ):
+        return False
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError):
+        return (
+            exc.errno in (errno.EPERM, errno.EACCES)
+            or getattr(exc, "winerror", None) == 5
+        )
+    return False
+
+
+def permission_reason(exc):
+    if isinstance(exc, PermissionDeniedError) and exc.reason:
+        return exc.reason
+    code = getattr(exc, "errno", None)
+    if code == errno.EPERM:
+        return "底层权限被系统拒绝（EPERM），已暂停后台刷新；授权后可手动重试"
+    if code == errno.EACCES:
+        return "底层权限被系统拒绝（EACCES），已暂停后台刷新；授权后可手动重试"
+    if getattr(exc, "winerror", None) == 5:
+        return "底层权限被系统拒绝（拒绝访问），已暂停后台刷新；授权后可手动重试"
+    return "底层权限被系统拒绝，已暂停后台刷新；授权后可手动重试"
+
+
+_API_AUTH_NOISE_RE = re.compile(
+    r"(?:http|status(?:_code|Code)?|error|code)[\"' \t:=#/-]*(?:401|403)\b|"
+    r"\b(?:401|403)\s*[:/-]|\b(?:401\s+unauthorized|403\s+forbidden|forbidden|unauthorized|unauthenticated)\b|"
+    r"permission_denied|invalid[ _-]?api[ _-]?key|not\s+logged\s+in|login\s+required",
+    re.IGNORECASE,
+)
+
+
+def detect_output_permission_denial(returncode, stdout="", stderr=""):
+    out = (
+        stdout.decode("utf-8", "replace")
+        if isinstance(stdout, (bytes, bytearray))
+        else (stdout or "")
+    )
+    err = (
+        stderr.decode("utf-8", "replace")
+        if isinstance(stderr, (bytes, bytearray))
+        else (stderr or "")
+    )
+    text = f"{err[:8192]}\n{out[:8192]}".strip()
+    if not text:
+        return ""
+    if re.search(
+        r"\bEPERM\b|NSPOSIXErrorDomain\s+Code=1\b|operation\s+not\s+permitted|不允许的操作",
+        text,
+        re.I,
+    ):
+        return "子进程权限被系统拒绝（EPERM），已暂停后台刷新；授权后可手动重试"
+    if re.search(r"\bEACCES\b|NSPOSIXErrorDomain\s+Code=13\b", text, re.I):
+        return "子进程权限被系统拒绝（EACCES），已暂停后台刷新；授权后可手动重试"
+    if re.search(
+        r"NSCocoaErrorDomain.*?(?:257|513)\b|don['’]t\s+have\s+permission\s+to\s+view\s+it|Sandbox:\s+[^\n]*\bdeny\(",
+        text,
+        re.I,
+    ):
+        return "子进程访问受保护位置被系统拒绝，已暂停后台刷新；授权后可手动重试"
+    if re.search(
+        r"\berrSecInteractionNotAllowed\b|User\s+interaction\s+is\s+not\s+allowed",
+        text,
+        re.I,
+    ):
+        return "钥匙串后台访问被拒绝，已暂停后台刷新；解锁或授权后可手动重试"
+    if not _API_AUTH_NOISE_RE.search(text):
+        if re.search(
+            r"\bWinError\s+5\b|\bERROR_ACCESS_DENIED\b|access\s+is\s+denied|拒绝访问",
+            text,
+            re.I,
+        ):
+            return "子进程权限被系统拒绝（拒绝访问），已暂停后台刷新；授权后可手动重试"
+        if re.search(
+            r"(?<![A-Z0-9_])permission\s+denied(?![A-Z0-9_])|权限不够",
+            text,
+            re.I,
+        ):
+            return "子进程权限被系统拒绝（EACCES），已暂停后台刷新；授权后可手动重试"
+    return ""
+
+
 def search(kind):
-    found = shutil.which(kind)
+    clean_dirs = [
+        raw
+        for raw in os.environ.get("PATH", "").split(os.pathsep)
+        if raw and Path(raw).is_absolute()
+    ]
+    clean_path = os.pathsep.join(clean_dirs)
+    found = shutil.which(kind, path=clean_path) if clean_path and not WIN else ""
     candidates = [Path(found)] if found else []
+    if WIN:
+        for raw in clean_dirs:
+            d = Path(raw)
+            candidates.extend(d / (kind + ext) for ext in (".exe", ".cmd"))
     candidates.extend(
         d / (kind + ext) for d in paths() for ext in ([".exe", ".cmd"] if WIN else [""])
     )
     for p in candidates:
-        if p.is_absolute() and p.is_file() and os.access(p, os.X_OK):
-            return str(p)
+        try:
+            if p.is_absolute() and p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+        except OSError:
+            continue
     return ""
 
 
@@ -63,11 +221,17 @@ def executable(kind, path):
 def environment():
     e = os.environ.copy()
     e["PATH"] = os.pathsep.join(
-        [e.get("PATH", os.defpath)] + [str(d) for d in paths() if d.is_dir()]
+        [
+            p
+            for p in e.get("PATH", os.defpath).split(os.pathsep)
+            if p and Path(p).is_absolute()
+        ]
+        + [str(d) for d in paths() if _is_dir(d)]
     )
     for key in (
         "ANTIGRAVITY_AGENT",
         "LEGION_LAUNCH",
+        "LEGION_PANEL_SESSION",
         "CODEX_THREAD_ID",
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDECODE",
@@ -89,14 +253,28 @@ def discover(kind, path):
                 if isinstance(x, dict) and x.get("id")
             ]
     if kind == "agy":
-        r = subprocess.run(
-            [path, "models"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env=environment(),
-            timeout=16,
-        )
+        try:
+            with safe_cwd() as td:
+                r = subprocess.run(
+                    [path, "models"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    cwd=td,
+                    env=environment(),
+                    timeout=16,
+                    creationflags=subprocess.CREATE_NO_WINDOW if WIN else 0,
+                )
+        except OSError as exc:
+            if is_permission_denied(exc):
+                raise PermissionDeniedError(
+                    permission_reason(exc),
+                    getattr(exc, "errno", None) or errno.EACCES,
+                ) from None
+            raise
         if r.returncode:
+            denied = detect_output_permission_denial(r.returncode, r.stdout, r.stderr)
+            if denied:
+                raise PermissionDeniedError(denied, errno.EACCES)
             raise ValueError("未能列出模型。检查登录或手动填写")
         return list(
             dict.fromkeys(
@@ -311,7 +489,7 @@ def lead_start(kind, folder, routine=False):
         f"你是河狸工坊当前主导。工坊命令示例：{command} guidance。"
         "首次处理任务先使用此入口的 guidance 命令读取七组现行规则、分工版本和操作说明，"
         "再用 state 核对已有任务。简单事直接完成，有独立成果才拆分。"
-        "只通过工坊申请派单，由用户逐单确认。核对实际交回，登记验收依据或退回缺口，交付合稿。"
+        "只通过工坊派单。已配置的普通文字任务直接执行，额外费用或超出分工时由工坊询问，不重复向用户确认。核对实际交回，登记验收依据或退回缺口，交付合稿。"
         "不自行批准、切换派单工具、增加费用或发布。绑定失效时保留成果并说明原因。"
     )
     if kind in ("claude", "codebuddy"):
@@ -396,33 +574,210 @@ def confirmation_pages(summary):
         remaining = remaining[end:]
 
 
+CONFIRM_TIMEOUT = 300.0
+_SOL_LOCAL = 0
+_LOCAL_PEERPID = 0x002
+_PROC_PIDPATHINFO_MAXSIZE = 4096
+_DARWIN_LIBC = None
+
+
+def _darwin_libc():
+    global _DARWIN_LIBC
+    if _DARWIN_LIBC is None:
+        lib = ctypes.CDLL(None, use_errno=True)
+        lib.getpeereid.argtypes = [
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.getpeereid.restype = ctypes.c_int
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        lib.pthread_fchdir_np.argtypes = [ctypes.c_int]
+        lib.pthread_fchdir_np.restype = ctypes.c_int
+        _DARWIN_LIBC = lib
+    return _DARWIN_LIBC
+
+
+def confirm_home():
+    raw = os.getenv("LEGION_HOME")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / "Library/Application Support/LegionOpen"
+
+
+def bundled_app_executable():
+    here = Path(__file__)
+    if here.is_symlink():
+        return None
+    resolved = here.resolve()
+    if (
+        len(resolved.parents) < 3
+        or resolved.parent.name != "core"
+        or resolved.parents[1].name != "Resources"
+        or resolved.parents[2].name != "Contents"
+    ):
+        return None
+    macos_dir = resolved.parents[2] / "MacOS"
+    exe = macos_dir / "河狸工坊"
+    if (
+        macos_dir.is_symlink()
+        or exe.is_symlink()
+        or not exe.is_file()
+        or not os.access(exe, os.X_OK)
+    ):
+        return None
+    if exe.stat().st_uid not in (0, os.geteuid()):
+        return None
+    return exe.resolve()
+
+
+def _verify_peer_server(sock, expected_exe):
+    libc = _darwin_libc()
+    euid = ctypes.c_uint32()
+    egid = ctypes.c_uint32()
+    if libc.getpeereid(sock.fileno(), ctypes.byref(euid), ctypes.byref(egid)) != 0:
+        return 0
+    if euid.value != os.geteuid():
+        return 0
+    raw_pid = sock.getsockopt(_SOL_LOCAL, _LOCAL_PEERPID, 4)
+    if len(raw_pid) != 4:
+        return 0
+    pid = int.from_bytes(raw_pid, sys.byteorder)
+    if pid <= 0:
+        return 0
+    buf = ctypes.create_string_buffer(_PROC_PIDPATHINFO_MAXSIZE)
+    n = libc.proc_pidpath(pid, buf, _PROC_PIDPATHINFO_MAXSIZE)
+    if n <= 0:
+        return 0
+    peer_path = Path(os.fsdecode(buf.raw[:n]))
+    if (
+        not peer_path.is_absolute()
+        or peer_path.is_symlink()
+        or not peer_path.is_file()
+        or peer_path.resolve() != expected_exe
+        or not os.path.samefile(peer_path, expected_exe)
+    ):
+        return 0
+    return pid
+
+
+def _confirm_mac(summary):
+    if sys.platform != "darwin" or not isinstance(summary, str) or not summary.strip():
+        return False
+    try:
+        expected_exe = bundled_app_executable()
+        if not expected_exe:
+            return False
+        root = confirm_home()
+        if not root.is_absolute():
+            return False
+        euid = os.geteuid()
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        root_fd = os.open(str(root), flags)
+        try:
+            st_root = os.fstat(root_fd)
+            if st_root.st_uid != euid or (st_root.st_mode & 0o022) != 0:
+                return False
+            conf_fd = os.open("confirm", flags, dir_fd=root_fd)
+        finally:
+            os.close(root_fd)
+        try:
+            st_conf = os.fstat(conf_fd)
+            if st_conf.st_uid != euid or (st_conf.st_mode & 0o077) != 0:
+                return False
+            st_sock = os.stat("ui.sock", dir_fd=conf_fd, follow_symlinks=False)
+            if not stat.S_ISSOCK(st_sock.st_mode) or st_sock.st_uid != euid:
+                return False
+            libc = _darwin_libc()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                if libc.pthread_fchdir_np(conf_fd) != 0:
+                    return False
+                try:
+                    sock.settimeout(min(5.0, max(0.05, CONFIRM_TIMEOUT)))
+                    sock.connect("ui.sock")
+                finally:
+                    libc.pthread_fchdir_np(-1)
+                peer_pid = _verify_peer_server(sock, expected_exe)
+                if not peer_pid:
+                    return False
+                req_id = secrets.token_hex(16)
+                nonce = secrets.token_hex(16)
+                content_hash = hashlib.sha256(summary.encode("utf-8")).hexdigest()
+                char_len = len(summary)
+                payload = (
+                    json.dumps(
+                        {
+                            "v": 1,
+                            "op": "confirm",
+                            "id": req_id,
+                            "nonce": nonce,
+                            "sha256": content_hash,
+                            "length": char_len,
+                            "summary": summary,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                deadline = time.monotonic() + CONFIRM_TIMEOUT
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                sock.settimeout(rem)
+                sock.sendall(payload)
+                chunks = bytearray()
+                while b"\n" not in chunks:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or len(chunks) > 16384:
+                        return False
+                    sock.settimeout(rem)
+                    part = sock.recv(4096)
+                    if not part:
+                        return False
+                    chunks.extend(part)
+                # The verified stream cannot switch peers. The UI may already
+                # have closed its end after writing the complete bound reply.
+                resp = json.loads(bytes(chunks.split(b"\n", 1)[0]).decode("utf-8"))
+                if not isinstance(resp, dict) or resp.get("v") != 1:
+                    return False
+                if (
+                    resp.get("id") != req_id
+                    or resp.get("sha256") != content_hash
+                    or resp.get("length") != char_len
+                    or resp.get("approved") is not True
+                ):
+                    return False
+                proof = resp.get("proof")
+                expected_proof = hashlib.sha256(
+                    f"{req_id}:{nonce}:{content_hash}:approve".encode("utf-8")
+                ).hexdigest()
+                return isinstance(proof, str) and hmac.compare_digest(
+                    proof, expected_proof
+                )
+        finally:
+            os.close(conf_fd)
+    except Exception:
+        return False
+
+
 def confirm(summary):
     """Display the exact pending material. Paging never sends a request."""
+    if not WIN:
+        return _confirm_mac(summary)
     pages = list(confirmation_pages(summary))
     page = 0
     while pages:
         title = f"河狸工坊 · 确认派单 {page+1}/{len(pages)}"
-        more = "下一页" if page+1 < len(pages) else "回到首页"
-        if WIN:
-            import ctypes
-            note = f"是：仅发送本单    否：{more}    取消：不发送\n\n"
-            decision = ctypes.windll.user32.MessageBoxW(None, note + pages[page], title, 0x223)
-            if decision != 7:
-                return decision == 6
-        else:
-            script = '''on run argv
-set picked to display dialog (item 1 of argv) with title (item 2 of argv) buttons {"取消", (item 3 of argv), "仅发送本单"} default button "取消" cancel button "取消" giving up after 120
-if gave up of picked then return "取消"
-return button returned of picked
-end run'''
-            result = subprocess.run(
-                ["/usr/bin/osascript", "-e", script, "--", pages[page], title, more],
-                capture_output=True, timeout=130,
-            )
-            if result.returncode:
-                return False
-            picked = result.stdout.decode("utf8").strip()
-            if picked != more:
-                return picked == "仅发送本单"
+        more = "下一页" if page + 1 < len(pages) else "回到首页"
+        import ctypes
+
+        note = f"是：仅发送本单    否：{more}    取消：不发送\n\n"
+        decision = ctypes.windll.user32.MessageBoxW(
+            None, note + pages[page], title, 0x223
+        )
+        if decision != 7:
+            return decision == 6
         page = (page + 1) % len(pages)
     return False

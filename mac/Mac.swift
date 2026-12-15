@@ -1,5 +1,8 @@
 import AppKit
+import CryptoKit
+import Darwin
 import Foundation
+import Security
 import SwiftUI
 
 // MARK: - Data Models
@@ -60,6 +63,31 @@ struct SourceItem: Identifiable, Equatable, Codable {
     var endpoint: String
     var limit: Int
     var quota: String
+    var refreshBlocked: Bool = false
+    var refreshReason: String = ""
+    var checked: TimeInterval? = nil
+
+    init(
+        id: String,
+        name: String,
+        kind: String,
+        endpoint: String,
+        limit: Int,
+        quota: String,
+        refreshBlocked: Bool = false,
+        refreshReason: String = "",
+        checked: TimeInterval? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.endpoint = endpoint
+        self.limit = limit
+        self.quota = quota.isEmpty ? "未知" : quota
+        self.refreshBlocked = refreshBlocked
+        self.refreshReason = refreshReason
+        self.checked = checked
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -70,6 +98,9 @@ struct SourceItem: Identifiable, Equatable, Codable {
         self.limit = c.flexInt(.limit, default: 3)
         let q = c.flexString(.quota)
         self.quota = q.isEmpty ? "未知" : q
+        self.refreshBlocked = c.flexBool(.refreshBlocked, default: false)
+        self.refreshReason = c.flexString(.refreshReason)
+        self.checked = c.flexOptionalDouble(.checked)
     }
 }
 
@@ -95,6 +126,7 @@ struct JobItem: Identifiable, Equatable, Codable {
     var assessedAt: TimeInterval?
     var receiptId: String = ""
     var receipt = ""
+    var savePending = false
     var replacedBy = ""
     var receivedAt: TimeInterval?
     var start: TimeInterval?
@@ -128,6 +160,7 @@ struct JobItem: Identifiable, Equatable, Codable {
         self.assessedAt = c.flexOptionalDouble(.assessedAt)
         self.receiptId = c.flexString(.receiptId)
         self.receipt = c.flexString(.receipt)
+        self.savePending = (try? c.decode(Bool.self, forKey: .savePending)) ?? false
         self.replacedBy = c.flexString(.replacedBy)
         self.receivedAt = c.flexOptionalDouble(.receivedAt)
         self.start = c.flexOptionalDouble(.start)
@@ -703,6 +736,1097 @@ extension KeyedDecodingContainer {
     }
 }
 
+// MARK: - Build Identity, Preferences Isolation, Early Install Gate & Safe Installer
+
+enum AppBuildIdentity {
+    static let appDisplayName = "河狸工坊"
+    static let appBundleName = "河狸工坊.app"
+    static let expectedShortVersion = "0.1.8"
+    static let expectedBundleVersion = "9"
+
+    #if LEGION_TEST_BUILD
+    static let isTestBuild = true
+    static let expectedBundleIdentifier = "org.legionopen.desktop.test"
+    #else
+    static let isTestBuild = false
+    static let expectedBundleIdentifier = "org.legionopen.desktop"
+    #endif
+
+    static func lexicalNormalizePath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let isAbs = trimmed.hasPrefix("/")
+        var stack: [String] = []
+        for part in trimmed.split(separator: "/", omittingEmptySubsequences: true) {
+            let s = String(part)
+            if s == "." { continue }
+            if s == ".." {
+                if !stack.isEmpty && stack.last != ".." {
+                    stack.removeLast()
+                } else if !isAbs {
+                    stack.append("..")
+                }
+                continue
+            }
+            stack.append(s)
+        }
+        if isAbs {
+            return "/" + stack.joined(separator: "/")
+        }
+        return stack.isEmpty ? "." : stack.joined(separator: "/")
+    }
+
+    static func canonicalComparisonPath(_ raw: String) -> String {
+        var norm = lexicalNormalizePath(raw)
+        if norm.hasPrefix("/System/Volumes/Data/") {
+            norm = String(norm.dropFirst("/System/Volumes/Data".count))
+        }
+        if norm == "/var" || norm.hasPrefix("/var/") {
+            norm = "/private" + norm
+        } else if norm == "/tmp" || norm.hasPrefix("/tmp/") {
+            norm = "/private" + norm
+        }
+        return norm
+    }
+
+    static func isPath(_ candidate: String, insideRoot root: String) -> Bool {
+        let c = canonicalComparisonPath(candidate)
+        let r = canonicalComparisonPath(root)
+        guard !c.isEmpty, !r.isEmpty, r != "/" else { return false }
+        return c == r || c.hasPrefix(r + "/")
+    }
+
+    static func realUserHomePath() -> String {
+        if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
+            let s = lexicalNormalizePath(String(cString: dir))
+            if s.hasPrefix("/") && s != "/" {
+                return s
+            }
+        }
+        return lexicalNormalizePath(FileManager.default.homeDirectoryForCurrentUser.path)
+    }
+
+    #if LEGION_TEST_BUILD
+    static func isolatedTestHomePath(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        let realHome = realUserHomePath()
+        if let raw = environment["LEGION_TEST_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           raw.hasPrefix("/") {
+            let norm = lexicalNormalizePath(raw)
+            // Test builds must never target real user home or real ~/Applications.
+            if !norm.isEmpty && norm != "/" && canonicalComparisonPath(norm) != canonicalComparisonPath(realHome) {
+                return norm
+            }
+        }
+        return lexicalNormalizePath(realHome + "/Library/Application Support/org.legionopen.desktop.test/TestHome")
+    }
+    #endif
+
+    static func targetApplicationsDirectoryURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        #if LEGION_TEST_BUILD
+        let home = isolatedTestHomePath(environment: environment)
+        return URL(fileURLWithPath: home + "/Applications", isDirectory: true)
+        #else
+        return URL(fileURLWithPath: realUserHomePath() + "/Applications", isDirectory: true)
+        #endif
+    }
+
+    static func targetInstalledAppURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        targetApplicationsDirectoryURL(environment: environment).appendingPathComponent(appBundleName, isDirectory: true)
+    }
+
+    static func effectiveDataHomeURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        if let raw = environment["LEGION_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            let expanded = (raw as NSString).expandingTildeInPath
+            let path = expanded.hasPrefix("/")
+                ? lexicalNormalizePath(expanded)
+                : lexicalNormalizePath(FileManager.default.currentDirectoryPath + "/" + expanded)
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        #if LEGION_TEST_BUILD
+        let base = isolatedTestHomePath(environment: environment)
+        return URL(fileURLWithPath: base + "/Library/Application Support/org.legionopen.desktop.test/LegionOpen", isDirectory: true)
+        #else
+        return URL(fileURLWithPath: realUserHomePath() + "/Library/Application Support/LegionOpen", isDirectory: true)
+        #endif
+    }
+}
+
+final class AppPreferences: @unchecked Sendable {
+    static var shared: AppPreferences {
+        #if LEGION_TEST_BUILD
+        return AppPreferences(testHomePath: AppBuildIdentity.isolatedTestHomePath())
+        #else
+        return productionShared
+        #endif
+    }
+
+    private static let productionShared = AppPreferences(userDefaults: .standard)
+
+    private let backingDefaults: UserDefaults?
+    private let fileURL: URL?
+    private let lock = NSLock()
+
+    init(userDefaults: UserDefaults) {
+        self.backingDefaults = userDefaults
+        self.fileURL = nil
+    }
+
+    init(testHomePath: String) {
+        self.backingDefaults = nil
+        let dir = URL(fileURLWithPath: testHomePath + "/Library/Preferences", isDirectory: true)
+        self.fileURL = dir.appendingPathComponent("org.legionopen.desktop.test.json", isDirectory: false)
+    }
+
+    init(fileURL: URL) {
+        self.backingDefaults = nil
+        self.fileURL = fileURL
+    }
+
+    private func readDictLocked() -> [String: Any] {
+        guard let fileURL,
+              let data = try? Data(contentsOf: fileURL),
+              let obj = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
+            return [:]
+        }
+        return obj
+    }
+
+    private func writeDictLocked(_ dict: [String: Any]) {
+        guard let fileURL else { return }
+        let dir = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    func object(forKey key: String) -> Any? {
+        if let backingDefaults {
+            return backingDefaults.object(forKey: key)
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return readDictLocked()[key]
+    }
+
+    func string(forKey key: String) -> String? {
+        if let backingDefaults {
+            return backingDefaults.string(forKey: key)
+        }
+        return object(forKey: key) as? String
+    }
+
+    func set(_ value: Any?, forKey key: String) {
+        if let backingDefaults {
+            if let value {
+                backingDefaults.set(value, forKey: key)
+            } else {
+                backingDefaults.removeObject(forKey: key)
+            }
+            return
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        var dict = readDictLocked()
+        if let value {
+            dict[key] = value
+        } else {
+            dict.removeValue(forKey: key)
+        }
+        writeDictLocked(dict)
+    }
+}
+
+enum DestinationInstallStatus: Equatable {
+    case notInstalled
+    case installedValid
+    case conflict(String)
+}
+
+struct StartupGateDecision: Equatable {
+    var requiresGuide: Bool
+    var detectedPath: String
+    var reasonSummary: String
+    var targetAppURL: URL
+    var applicationsDirURL: URL
+    var initialDestinationStatus: DestinationInstallStatus
+}
+
+enum InstallLocationGate {
+    static func currentProcessExecutablePath() -> String {
+        var size: UInt32 = 0
+        _ = _NSGetExecutablePath(nil, &size)
+        if size > 0 {
+            var buf = [CChar](repeating: 0, count: Int(size) + 1)
+            if _NSGetExecutablePath(&buf, &size) == 0 {
+                let path = String(cString: buf)
+                if !path.isEmpty { return path }
+            }
+        }
+        return CommandLine.arguments.first ?? ""
+    }
+
+    static func deriveEnclosingAppBundlePath(from executableOrBundlePath: String) -> String? {
+        let norm = AppBuildIdentity.lexicalNormalizePath(executableOrBundlePath)
+        guard !norm.isEmpty else { return nil }
+        if norm.lowercased().hasSuffix(".app") {
+            return norm
+        }
+        let parts = norm.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        let prefix = norm.hasPrefix("/") ? "/" : ""
+        for idx in parts.indices.reversed() {
+            if parts[idx].lowercased().hasSuffix(".app") {
+                return prefix + parts[0...idx].joined(separator: "/")
+            }
+        }
+        return nil
+    }
+
+    static func darwinRealpath(_ path: String) -> String? {
+        guard !path.isEmpty else { return nil }
+        guard let cPtr = Darwin.realpath(path, nil) else { return nil }
+        defer { free(cPtr) }
+        return String(cString: cPtr)
+    }
+
+    /// Reads top-level symlink target (e.g. ~/Downloads -> /Volumes/Data/Downloads) via readlink on the link entry itself, without opening the directory.
+    private static func readTopLevelSymlinkTargetIfLink(_ path: String) -> String? {
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK else { return nil }
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+        let len = Darwin.readlink(path, &buf, Int(PATH_MAX))
+        guard len > 0 else { return nil }
+        let raw = String(decoding: buf.prefix(len).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        if raw.hasPrefix("/") {
+            return AppBuildIdentity.lexicalNormalizePath(raw)
+        }
+        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        return AppBuildIdentity.lexicalNormalizePath(parent + "/" + raw)
+    }
+
+    static func protectedRoots(forHomes homes: [String]) -> [String] {
+        var roots: [String] = []
+        var seen = Set<String>()
+        func add(_ raw: String) {
+            let norm = AppBuildIdentity.lexicalNormalizePath(raw)
+            guard !norm.isEmpty, norm != "/" else { return }
+            let key = AppBuildIdentity.canonicalComparisonPath(norm)
+            if seen.insert(key).inserted {
+                roots.append(norm)
+            }
+            if let target = readTopLevelSymlinkTargetIfLink(norm) {
+                let tKey = AppBuildIdentity.canonicalComparisonPath(target)
+                if seen.insert(tKey).inserted {
+                    roots.append(target)
+                }
+            }
+        }
+        for home in homes where !home.isEmpty && home != "/" {
+            let h = AppBuildIdentity.lexicalNormalizePath(home)
+            for sub in ["Desktop", "Downloads", "Documents"] {
+                add(h + "/" + sub)
+                add(h + "/Library/Mobile Documents/com~apple~CloudDocs/" + sub)
+            }
+        }
+        return roots
+    }
+
+    static func hasAppTranslocationSegment(_ path: String) -> Bool {
+        let norm = AppBuildIdentity.lexicalNormalizePath(path)
+        return norm.split(separator: "/").contains { $0 == "AppTranslocation" }
+    }
+
+    static func classifySinglePath(_ path: String, protectedRoots roots: [String]) -> String? {
+        guard !path.isEmpty else { return nil }
+        if hasAppTranslocationSegment(path) {
+            return "系统隔离转移目录（AppTranslocation）"
+        }
+        for root in roots {
+            if AppBuildIdentity.isPath(path, insideRoot: root) {
+                let base = URL(fileURLWithPath: root).lastPathComponent
+                switch base {
+                case "Desktop": return "桌面（Desktop）"
+                case "Downloads": return "下载（Downloads）"
+                case "Documents": return "文稿（Documents）"
+                default: return "受保护文件夹（\(base)）"
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func applicableHomes(
+        forCandidatePaths candidates: [String],
+        environment: [String: String]
+    ) -> [String] {
+        let realHome = AppBuildIdentity.realUserHomePath()
+        #if LEGION_TEST_BUILD
+        let testHome = AppBuildIdentity.isolatedTestHomePath(environment: environment)
+        let allInsideTestHome = !candidates.isEmpty && candidates.allSatisfy {
+            AppBuildIdentity.isPath($0, insideRoot: testHome)
+        }
+        if allInsideTestHome {
+            return [testHome]
+        }
+        return [testHome, realHome]
+        #else
+        var homes = [realHome]
+        let fmHome = AppBuildIdentity.lexicalNormalizePath(FileManager.default.homeDirectoryForCurrentUser.path)
+        if AppBuildIdentity.canonicalComparisonPath(fmHome) != AppBuildIdentity.canonicalComparisonPath(realHome) {
+            homes.append(fmHome)
+        }
+        return homes
+        #endif
+    }
+
+    static func isProtectedOrTranslocatedPath(
+        _ rawPath: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        evaluatePath(
+            rawExecutablePath: rawPath,
+            rawArgv0: nil,
+            environment: environment,
+            inspectDestination: false
+        ).requiresGuide
+    }
+
+    /// Evaluates startup path BEFORE starting any background work, sidebar, instance check, or CoreIPC.
+    /// Does NOT access bundle resources or run scripts inside protected directories.
+    static func evaluatePath(
+        rawExecutablePath: String,
+        rawArgv0: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        inspectDestination: Bool = true
+    ) -> StartupGateDecision {
+        var rawCandidates: [String] = []
+        for item in [rawExecutablePath, rawArgv0 ?? ""] {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let absPath: String
+            if trimmed.hasPrefix("/") {
+                absPath = AppBuildIdentity.lexicalNormalizePath(trimmed)
+            } else {
+                absPath = AppBuildIdentity.lexicalNormalizePath(FileManager.default.currentDirectoryPath + "/" + trimmed)
+            }
+            if !rawCandidates.contains(absPath) {
+                rawCandidates.append(absPath)
+            }
+            if let bundlePath = deriveEnclosingAppBundlePath(from: absPath),
+               !rawCandidates.contains(bundlePath) {
+                rawCandidates.append(bundlePath)
+            }
+        }
+
+        let initialHomes = applicableHomes(forCandidatePaths: rawCandidates, environment: environment)
+        let initialRoots = protectedRoots(forHomes: initialHomes)
+        let appsDir = AppBuildIdentity.targetApplicationsDirectoryURL(environment: environment)
+        let dstApp = AppBuildIdentity.targetInstalledAppURL(environment: environment)
+
+        // Step 1: Lexical check first so running directly inside Desktop/Downloads/Documents never touches protected files at startup.
+        for candidate in rawCandidates {
+            if let hit = classifySinglePath(candidate, protectedRoots: initialRoots) {
+                let displayPath = deriveEnclosingAppBundlePath(from: candidate) ?? candidate
+                let dstStatus = inspectDestination
+                    ? BundleInstaller.inspectDestinationStatus(
+                        targetAppURL: dstApp,
+                        applicationsDirURL: appsDir,
+                        userHomePath: initialHomes.first ?? AppBuildIdentity.realUserHomePath(),
+                        expectedBundleID: AppBuildIdentity.expectedBundleIdentifier
+                    )
+                    : .notInstalled
+                return StartupGateDecision(
+                    requiresGuide: true,
+                    detectedPath: displayPath,
+                    reasonSummary: hit,
+                    targetAppURL: dstApp,
+                    applicationsDirURL: appsDir,
+                    initialDestinationStatus: dstStatus
+                )
+            }
+        }
+
+        // Step 2: Resolve symlinks (realpath) when lexical path is outside protected dirs, catching symlinks pointing INTO Desktop/Downloads/Documents/AppTranslocation.
+        var resolvedCandidates: [String] = []
+        for candidate in rawCandidates {
+            if let rp = darwinRealpath(candidate) {
+                let norm = AppBuildIdentity.lexicalNormalizePath(rp)
+                if !resolvedCandidates.contains(norm) {
+                    resolvedCandidates.append(norm)
+                }
+                if let bundlePath = deriveEnclosingAppBundlePath(from: norm),
+                   !resolvedCandidates.contains(bundlePath) {
+                    resolvedCandidates.append(bundlePath)
+                }
+            }
+        }
+
+        let resolvedHomes = applicableHomes(forCandidatePaths: resolvedCandidates.isEmpty ? rawCandidates : resolvedCandidates, environment: environment)
+        let resolvedRoots = protectedRoots(forHomes: resolvedHomes)
+        for resolved in resolvedCandidates {
+            if let hit = classifySinglePath(resolved, protectedRoots: resolvedRoots) {
+                let displayPath = deriveEnclosingAppBundlePath(from: resolved) ?? resolved
+                let dstStatus = inspectDestination
+                    ? BundleInstaller.inspectDestinationStatus(
+                        targetAppURL: dstApp,
+                        applicationsDirURL: appsDir,
+                        userHomePath: resolvedHomes.first ?? AppBuildIdentity.realUserHomePath(),
+                        expectedBundleID: AppBuildIdentity.expectedBundleIdentifier
+                    )
+                    : .notInstalled
+                return StartupGateDecision(
+                    requiresGuide: true,
+                    detectedPath: displayPath,
+                    reasonSummary: hit + "（经软链接解析）",
+                    targetAppURL: dstApp,
+                    applicationsDirURL: appsDir,
+                    initialDestinationStatus: dstStatus
+                )
+            }
+        }
+
+        let fallbackPath = rawCandidates.first ?? ""
+        return StartupGateDecision(
+            requiresGuide: false,
+            detectedPath: deriveEnclosingAppBundlePath(from: fallbackPath) ?? fallbackPath,
+            reasonSummary: "",
+            targetAppURL: dstApp,
+            applicationsDirURL: appsDir,
+            initialDestinationStatus: .notInstalled
+        )
+    }
+
+    static func evaluateStartup(environment: [String: String] = ProcessInfo.processInfo.environment) -> StartupGateDecision {
+        evaluatePath(
+            rawExecutablePath: currentProcessExecutablePath(),
+            rawArgv0: CommandLine.arguments.first,
+            environment: environment,
+            inspectDestination: true
+        )
+    }
+}
+
+enum BundleInstallError: LocalizedError, Equatable {
+    case sourceNotAppBundle(String)
+    case destinationConflict(String)
+    case verificationFailed(String)
+    case stagingFailed(String)
+    case consistencyMismatch(String)
+    case moveFailed(String)
+    case openFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .sourceNotAppBundle(let msg),
+             .destinationConflict(let msg),
+             .verificationFailed(let msg),
+             .stagingFailed(let msg),
+             .consistencyMismatch(let msg),
+             .moveFailed(let msg),
+             .openFailed(let msg):
+            return msg
+        }
+    }
+}
+
+struct BundleFingerprint: Equatable {
+    var bundleID: String
+    var shortVersion: String
+    var bundleVersion: String
+    var executableName: String
+    var signingID: String
+    var teamID: String?
+    var cdhash: Data
+    var executableSHA256: String
+    var treeManifestSHA256: String
+}
+
+enum BundleInstaller {
+    #if LEGION_TEST_BUILD
+    nonisolated(unsafe) static var testBeforeVerifyStagedHook: ((URL) throws -> Void)?
+    nonisolated(unsafe) static var testAfterMoveBeforeVerifyHook: ((URL) throws -> Void)?
+    #endif
+
+    static func hasSymlinkBetween(ancestorPath: String, targetPath: String) -> Bool {
+        let anc = AppBuildIdentity.lexicalNormalizePath(ancestorPath)
+        let tgt = AppBuildIdentity.lexicalNormalizePath(targetPath)
+        guard !anc.isEmpty, !tgt.isEmpty else { return true }
+        var st = stat()
+        if Darwin.lstat(anc, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+            return true
+        }
+        guard tgt == anc || tgt.hasPrefix(anc + "/") else {
+            return Darwin.lstat(tgt, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+        }
+        if tgt == anc { return false }
+        let suffix = tgt.dropFirst(anc.count + 1)
+        var cur = anc
+        for comp in suffix.split(separator: "/") {
+            cur += "/" + comp
+            var cst = stat()
+            if Darwin.lstat(cur, &cst) == 0 && (cst.st_mode & S_IFMT) == S_IFLNK {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func sha256Hex(of fileURL: URL) throws -> String {
+        let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Walks bundle tree without following symlinks; rejects escaping symlinks and hashes structure + critical files.
+    static func computeTreeManifestAndCheckSymlinks(at appURL: URL) throws -> String {
+        let rootPath = AppBuildIdentity.lexicalNormalizePath(appURL.path)
+        var rootStat = stat()
+        guard Darwin.lstat(rootPath, &rootStat) == 0,
+              (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw BundleInstallError.verificationFailed("应用包目录不存在或不是普通文件夹。")
+        }
+
+        var entries: [String] = []
+        func walk(dirPath: String, relPrefix: String) throws {
+            guard let dp = Darwin.opendir(dirPath) else {
+                throw BundleInstallError.verificationFailed("无法读取应用包目录内容（权限受限或已损坏）。")
+            }
+            defer { Darwin.closedir(dp) }
+            var names: [String] = []
+            while let ent = Darwin.readdir(dp) {
+                let name = withUnsafePointer(to: ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) {
+                        String(cString: $0)
+                    }
+                }
+                if name == "." || name == ".." || name == ".DS_Store" { continue }
+                names.append(name)
+            }
+            names.sort()
+            for name in names {
+                let full = dirPath + "/" + name
+                let rel = relPrefix.isEmpty ? name : (relPrefix + "/" + name)
+                var st = stat()
+                guard Darwin.lstat(full, &st) == 0 else {
+                    throw BundleInstallError.verificationFailed("无法校验包内条目：\(rel)")
+                }
+                let ftype = st.st_mode & S_IFMT
+                if ftype == S_IFLNK {
+                    var buf = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+                    let len = Darwin.readlink(full, &buf, Int(PATH_MAX))
+                    guard len > 0 else {
+                        throw BundleInstallError.verificationFailed("包内软链接损坏：\(rel)")
+                    }
+                    let linkTarget = String(decoding: buf.prefix(len).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                    let resolvedLex = linkTarget.hasPrefix("/")
+                        ? AppBuildIdentity.lexicalNormalizePath(linkTarget)
+                        : AppBuildIdentity.lexicalNormalizePath(dirPath + "/" + linkTarget)
+                    guard AppBuildIdentity.isPath(resolvedLex, insideRoot: rootPath) else {
+                        throw BundleInstallError.verificationFailed("包内包含越界软链接：\(rel)")
+                    }
+                    entries.append("L|\(rel)|\(linkTarget)")
+                } else if ftype == S_IFDIR {
+                    entries.append("D|\(rel)")
+                    try walk(dirPath: full, relPrefix: rel)
+                } else if ftype == S_IFREG {
+                    let isExec = (st.st_mode & 0o111) != 0 ? "1" : "0"
+                    var line = "F|\(rel)|\(st.st_size)|\(isExec)"
+                    if rel == "Contents/Info.plist"
+                        || rel == "Contents/Resources/legion-open"
+                        || (rel.hasPrefix("Contents/Resources/core/") && (rel.hasSuffix(".py") || rel.hasSuffix(".json"))) {
+                        let digest = try sha256Hex(of: URL(fileURLWithPath: full))
+                        line += "|\(digest)"
+                    }
+                    entries.append(line)
+                } else {
+                    throw BundleInstallError.verificationFailed("包内包含异常特殊文件：\(rel)")
+                }
+            }
+        }
+
+        try walk(dirPath: rootPath, relPrefix: "")
+        let joined = entries.joined(separator: "\n")
+        return SHA256.hash(data: Data(joined.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func verifyBundle(
+        at appURL: URL,
+        expectedBundleID: String,
+        expectedShortVersion: String = AppBuildIdentity.expectedShortVersion,
+        expectedBundleVersion: String = AppBuildIdentity.expectedBundleVersion,
+        requireVersionMatch: Bool = true
+    ) throws -> BundleFingerprint {
+        let path = AppBuildIdentity.lexicalNormalizePath(appURL.path)
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0 else {
+            throw BundleInstallError.verificationFailed("未找到应用包：\(path)")
+        }
+        if (st.st_mode & S_IFMT) == S_IFLNK {
+            throw BundleInstallError.destinationConflict("检测到软链接（\(path)），绝不覆盖或自动打开软链接。")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR, appURL.pathExtension.lowercased() == "app" else {
+            throw BundleInstallError.destinationConflict("目标不是有效的应用包目录（\(path)）。")
+        }
+
+        let contentsPath = path + "/Contents"
+        let plistPath = contentsPath + "/Info.plist"
+        var cStat = stat()
+        var pStat = stat()
+        guard Darwin.lstat(contentsPath, &cStat) == 0, (cStat.st_mode & S_IFMT) == S_IFDIR,
+              Darwin.lstat(plistPath, &pStat) == 0, (pStat.st_mode & S_IFMT) == S_IFREG else {
+            throw BundleInstallError.verificationFailed("应用包结构不完整或 Info.plist 异常。")
+        }
+
+        guard let plistData = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+              let info = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any] else {
+            throw BundleInstallError.verificationFailed("无法解析应用包 Info.plist。")
+        }
+
+        let bundleID = (info["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard bundleID == expectedBundleID else {
+            let shown = bundleID.isEmpty ? "无标识" : bundleID
+            throw BundleInstallError.destinationConflict("应用标识不匹配（检测到 \(shown)，预期 \(expectedBundleID)）。")
+        }
+
+        let pkgType = (info["CFBundlePackageType"] as? String) ?? "APPL"
+        guard pkgType == "APPL" else {
+            throw BundleInstallError.verificationFailed("应用包类型无效（\(pkgType)）。")
+        }
+
+        let shortVer = (info["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let buildVer = (info["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if requireVersionMatch {
+            guard shortVer == expectedShortVersion && buildVer == expectedBundleVersion else {
+                let verDesc = shortVer.isEmpty ? "未知版本" : "\(shortVer) (\(buildVer))"
+                throw BundleInstallError.destinationConflict(
+                    "目标位置已存在同名旧包或不同版本（\(verDesc)），为防覆盖或误开，请先退出并将其移到别处。"
+                )
+            }
+        }
+
+        let exeName = (info["CFBundleExecutable"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !exeName.isEmpty, !exeName.contains("/"), exeName != ".", exeName != ".." else {
+            throw BundleInstallError.verificationFailed("应用包主程序配置无效。")
+        }
+
+        let macosDir = contentsPath + "/MacOS"
+        let exePath = macosDir + "/" + exeName
+        var mStat = stat()
+        var eStat = stat()
+        guard Darwin.lstat(macosDir, &mStat) == 0, (mStat.st_mode & S_IFMT) == S_IFDIR,
+              Darwin.lstat(exePath, &eStat) == 0, (eStat.st_mode & S_IFMT) == S_IFREG,
+              FileManager.default.isExecutableFile(atPath: exePath) else {
+            throw BundleInstallError.verificationFailed("应用包主程序缺失或不可执行。")
+        }
+
+        let treeManifest = try computeTreeManifestAndCheckSymlinks(at: URL(fileURLWithPath: path, isDirectory: true))
+        let exeDigest = try sha256Hex(of: URL(fileURLWithPath: exePath))
+
+        // Native Security.framework static code signature strict & deep validation (no external script / subprocess).
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(URL(fileURLWithPath: path, isDirectory: true) as CFURL, SecCSFlags(), &staticCode)
+        guard createStatus == errSecSuccess, let code = staticCode else {
+            throw BundleInstallError.verificationFailed("无法读取应用代码签名（状态码 \(createStatus)）。")
+        }
+
+        let checkFlags = SecCSFlags(rawValue: UInt32(kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate))
+        var secErr: Unmanaged<CFError>?
+        let validStatus = SecStaticCodeCheckValidityWithErrors(code, checkFlags, nil, &secErr)
+        if let secErr { secErr.release() }
+        guard validStatus == errSecSuccess else {
+            throw BundleInstallError.verificationFailed("应用签名校验未通过或文件已损坏（状态码 \(validStatus)）。")
+        }
+
+        var signInfoRef: CFDictionary?
+        let infoStatus = SecCodeCopySigningInformation(code, SecCSFlags(rawValue: UInt32(kSecCSSigningInformation)), &signInfoRef)
+        guard infoStatus == errSecSuccess, let signInfo = signInfoRef as? [String: Any] else {
+            throw BundleInstallError.verificationFailed("无法读取签名元数据（状态码 \(infoStatus)）。")
+        }
+
+        let signingID = (signInfo[kSecCodeInfoIdentifier as String] as? String) ?? ""
+        guard signingID == expectedBundleID else {
+            throw BundleInstallError.verificationFailed("签名内嵌标识不匹配（检测到 \(signingID)）。")
+        }
+
+        let teamID = signInfo[kSecCodeInfoTeamIdentifier as String] as? String
+        guard let cdhash = signInfo[kSecCodeInfoUnique as String] as? Data, !cdhash.isEmpty else {
+            throw BundleInstallError.verificationFailed("签名缺少唯一摘要（CDHash）。")
+        }
+
+        return BundleFingerprint(
+            bundleID: bundleID,
+            shortVersion: shortVer,
+            bundleVersion: buildVer,
+            executableName: exeName,
+            signingID: signingID,
+            teamID: teamID,
+            cdhash: cdhash,
+            executableSHA256: exeDigest,
+            treeManifestSHA256: treeManifest
+        )
+    }
+
+    static func inspectDestinationStatus(
+        targetAppURL: URL,
+        applicationsDirURL: URL,
+        userHomePath: String,
+        expectedBundleID: String
+    ) -> DestinationInstallStatus {
+        let appsPath = AppBuildIdentity.lexicalNormalizePath(applicationsDirURL.path)
+        if hasSymlinkBetween(ancestorPath: userHomePath, targetPath: appsPath) {
+            return .conflict("个人 Applications 路径包含软链接（\(appsPath)），为防误写已阻止自动安装或打开。")
+        }
+        var appsStat = stat()
+        if Darwin.lstat(appsPath, &appsStat) == 0 && (appsStat.st_mode & S_IFMT) != S_IFDIR {
+            return .conflict("个人 Applications 路径不是文件夹（\(appsPath)），请先手动检查。")
+        }
+
+        let dstPath = AppBuildIdentity.lexicalNormalizePath(targetAppURL.path)
+        var dstStat = stat()
+        if Darwin.lstat(dstPath, &dstStat) != 0 {
+            if errno == ENOENT {
+                return .notInstalled
+            }
+            return .conflict("无法检查目标位置（\(dstPath)）：错误码 \(errno)。")
+        }
+
+        if (dstStat.st_mode & S_IFMT) == S_IFLNK {
+            return .conflict("目标位置已存在软链接（\(dstPath)），绝不覆盖或自动打开。请先手动移走该软链接。")
+        }
+        if (dstStat.st_mode & S_IFMT) != S_IFDIR {
+            return .conflict("目标位置已存在同名非应用文件（\(dstPath)），绝不覆盖。请先将其移到别处。")
+        }
+
+        do {
+            _ = try verifyBundle(at: targetAppURL, expectedBundleID: expectedBundleID, requireVersionMatch: true)
+            return .installedValid
+        } catch {
+            return .conflict(error.localizedDescription)
+        }
+    }
+
+    private static func makeStagingWritableForCleanup(at rootURL: URL) {
+        let fm = FileManager.default
+        if let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
+            for case let url as URL in enumerator {
+                var st = stat()
+                if Darwin.lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR {
+                    _ = Darwin.chmod(url.path, mode_t(st.st_mode | 0o700))
+                }
+            }
+        }
+        var rst = stat()
+        if Darwin.lstat(rootURL.path, &rst) == 0 && (rst.st_mode & S_IFMT) == S_IFDIR {
+            _ = Darwin.chmod(rootURL.path, mode_t(rst.st_mode | 0o700))
+        }
+    }
+
+    private static func cleanupStagingDirectory(_ stagingURL: URL, inside applicationsDirURL: URL) {
+        let stagePath = AppBuildIdentity.lexicalNormalizePath(stagingURL.path)
+        let appsPath = AppBuildIdentity.lexicalNormalizePath(applicationsDirURL.path)
+        guard stagePath.hasPrefix(appsPath + "/.legion-install-staging-") else { return }
+        var st = stat()
+        guard Darwin.lstat(stagePath, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return }
+        do {
+            try FileManager.default.removeItem(atPath: stagePath)
+        } catch {
+            makeStagingWritableForCleanup(at: URL(fileURLWithPath: stagePath, isDirectory: true))
+            try? FileManager.default.removeItem(atPath: stagePath)
+        }
+    }
+
+    /// Validates source & destination, stages on same volume, verifies source == product, atomically moves with RENAME_EXCL, and recovers cleanly on any failure.
+    static func installVerifiedBundle(
+        from rawSourceBundleURL: URL,
+        to applicationsDirURL: URL,
+        userHomePath: String,
+        expectedBundleID: String = AppBuildIdentity.expectedBundleIdentifier
+    ) throws -> URL {
+        let appsPath = AppBuildIdentity.lexicalNormalizePath(applicationsDirURL.path)
+        let dstURL = applicationsDirURL.appendingPathComponent(AppBuildIdentity.appBundleName, isDirectory: true)
+        let dstPath = AppBuildIdentity.lexicalNormalizePath(dstURL.path)
+
+        guard !hasSymlinkBetween(ancestorPath: userHomePath, targetPath: appsPath) else {
+            throw BundleInstallError.destinationConflict("目标 Applications 路径包含软链接（\(appsPath)），已拒绝安装。")
+        }
+
+        // Resolve source bundle path (in case user launched via a symlink on Desktop/Downloads).
+        let rawResolved = InstallLocationGate.darwinRealpath(rawSourceBundleURL.path)
+            ?? AppBuildIdentity.lexicalNormalizePath(rawSourceBundleURL.path)
+        let resolvedSourcePath = InstallLocationGate.deriveEnclosingAppBundlePath(from: rawResolved) ?? rawResolved
+        guard resolvedSourcePath.lowercased().hasSuffix(".app") else {
+            throw BundleInstallError.sourceNotAppBundle("当前运行程序不是完整的应用包（.app），无法自动安装。")
+        }
+        guard AppBuildIdentity.canonicalComparisonPath(resolvedSourcePath) != AppBuildIdentity.canonicalComparisonPath(dstPath) else {
+            throw BundleInstallError.destinationConflict("来源与目标位置相同，无需重复安装。")
+        }
+
+        // Reject immediately if anything (including a broken symlink) already exists at destination.
+        var preDstStat = stat()
+        if Darwin.lstat(dstPath, &preDstStat) == 0 {
+            throw BundleInstallError.destinationConflict("目标位置已存在同名对象（\(dstPath)），绝不覆盖。请先移走原有对象。")
+        }
+
+        // Validate source bundle identity, strict deep code signature, and compute fingerprint.
+        let sourceURL = URL(fileURLWithPath: resolvedSourcePath, isDirectory: true)
+        let sourceFingerprint = try verifyBundle(at: sourceURL, expectedBundleID: expectedBundleID, requireVersionMatch: true)
+
+        // Ensure ~/Applications exists as a real user-owned directory.
+        var createdAppsDir = false
+        var appsStat = stat()
+        if Darwin.lstat(appsPath, &appsStat) != 0 {
+            guard errno == ENOENT else {
+                throw BundleInstallError.stagingFailed("无法访问个人 Applications 目录（错误码 \(errno)）。")
+            }
+            try FileManager.default.createDirectory(
+                at: URL(fileURLWithPath: appsPath, isDirectory: true),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o755]
+            )
+            createdAppsDir = true
+        }
+        guard Darwin.lstat(appsPath, &appsStat) == 0,
+              (appsStat.st_mode & S_IFMT) == S_IFDIR,
+              appsStat.st_uid == getuid() else {
+            throw BundleInstallError.stagingFailed("个人 Applications 目录不是当前用户拥有的普通文件夹。")
+        }
+
+        let stagingName = ".legion-install-staging-\(UUID().uuidString)"
+        let stagingURL = URL(fileURLWithPath: appsPath + "/" + stagingName, isDirectory: true)
+        guard Darwin.mkdir(stagingURL.path, 0o700) == 0 else {
+            if createdAppsDir { _ = Darwin.rmdir(appsPath) }
+            throw BundleInstallError.stagingFailed("无法创建安全暂存目录（错误码 \(errno)）。")
+        }
+
+        var movedToDestination = false
+        var stagedInode: ino_t = 0
+        var stagedDev: dev_t = 0
+
+        do {
+            var stageDirStat = stat()
+            guard Darwin.lstat(stagingURL.path, &stageDirStat) == 0,
+                  (stageDirStat.st_mode & S_IFMT) == S_IFDIR,
+                  stageDirStat.st_uid == getuid() else {
+                throw BundleInstallError.stagingFailed("安全暂存目录状态异常。")
+            }
+            guard stageDirStat.st_dev == appsStat.st_dev else {
+                throw BundleInstallError.stagingFailed("暂存目录与目标 Applications 不在同一磁盘卷，已取消移动。")
+            }
+
+            let stagedAppURL = stagingURL.appendingPathComponent(AppBuildIdentity.appBundleName, isDirectory: true)
+            try FileManager.default.copyItem(at: sourceURL, to: stagedAppURL)
+            makeStagingWritableForCleanup(at: stagedAppURL)
+
+            #if LEGION_TEST_BUILD
+            if let hook = testBeforeVerifyStagedHook {
+                try hook(stagedAppURL)
+            }
+            #endif
+
+            let stagedFingerprint = try verifyBundle(at: stagedAppURL, expectedBundleID: expectedBundleID, requireVersionMatch: true)
+            guard stagedFingerprint == sourceFingerprint else {
+                throw BundleInstallError.consistencyMismatch("暂存产物与来源应用不一致（签名摘要或文件清单不匹配），已中止安装。")
+            }
+
+            var stagedAppStat = stat()
+            guard Darwin.lstat(stagedAppURL.path, &stagedAppStat) == 0,
+                  (stagedAppStat.st_mode & S_IFMT) == S_IFDIR,
+                  stagedAppStat.st_dev == appsStat.st_dev else {
+                throw BundleInstallError.stagingFailed("暂存应用包校验异常或跨卷。")
+            }
+            stagedInode = stagedAppStat.st_ino
+            stagedDev = stagedAppStat.st_dev
+
+            // Kernel-enforced same-volume non-overwriting atomic move.
+            if renamex_np(stagedAppURL.path, dstPath, UInt32(RENAME_EXCL)) != 0 {
+                let errCode = errno
+                if errCode == EEXIST {
+                    throw BundleInstallError.destinationConflict("目标位置已存在同名对象，已阻止覆盖。")
+                }
+                if errCode == EXDEV {
+                    throw BundleInstallError.moveFailed("暂存与目标不在同一磁盘卷（EXDEV），已阻止移动。")
+                }
+                throw BundleInstallError.moveFailed("原子移动失败（错误码 \(errCode)）。")
+            }
+            movedToDestination = true
+
+            #if LEGION_TEST_BUILD
+            if let hook = testAfterMoveBeforeVerifyHook {
+                try hook(dstURL)
+            }
+            #endif
+
+            var finalStat = stat()
+            guard Darwin.lstat(dstPath, &finalStat) == 0,
+                  (finalStat.st_mode & S_IFMT) == S_IFDIR,
+                  finalStat.st_ino == stagedInode,
+                  finalStat.st_dev == stagedDev else {
+                throw BundleInstallError.consistencyMismatch("安装后目标对象标识变化，校验未通过。")
+            }
+
+            let finalFingerprint = try verifyBundle(at: dstURL, expectedBundleID: expectedBundleID, requireVersionMatch: true)
+            guard finalFingerprint == sourceFingerprint else {
+                throw BundleInstallError.consistencyMismatch("安装后产物与来源不一致，已回滚清理。")
+            }
+
+            _ = Darwin.rmdir(stagingURL.path)
+            cleanupStagingDirectory(stagingURL, inside: applicationsDirURL)
+            return dstURL
+        } catch {
+            // Failure recovery: never touch pre-existing files; only roll back our own newly-moved inode if post-move verification failed.
+            if movedToDestination && stagedInode != 0 {
+                var curStat = stat()
+                if Darwin.lstat(dstPath, &curStat) == 0,
+                   (curStat.st_mode & S_IFMT) == S_IFDIR,
+                   curStat.st_ino == stagedInode,
+                   curStat.st_dev == stagedDev {
+                    let rollbackPath = stagingURL.appendingPathComponent("rollback.app").path
+                    _ = renamex_np(dstPath, rollbackPath, UInt32(RENAME_EXCL))
+                }
+            }
+            cleanupStagingDirectory(stagingURL, inside: applicationsDirURL)
+            if createdAppsDir {
+                _ = Darwin.rmdir(appsPath)
+            }
+            throw error
+        }
+    }
+
+    static func verifyInstalledBeforeOpen(
+        targetAppURL: URL,
+        applicationsDirURL: URL,
+        userHomePath: String,
+        expectedBundleID: String = AppBuildIdentity.expectedBundleIdentifier
+    ) throws -> URL {
+        let status = inspectDestinationStatus(
+            targetAppURL: targetAppURL,
+            applicationsDirURL: applicationsDirURL,
+            userHomePath: userHomePath,
+            expectedBundleID: expectedBundleID
+        )
+        switch status {
+        case .installedValid:
+            return targetAppURL
+        case .notInstalled:
+            throw BundleInstallError.openFailed("未找到已安装版本，请先安装。")
+        case .conflict(let reason):
+            throw BundleInstallError.destinationConflict(reason)
+        }
+    }
+}
+
+// MARK: - Persistent Query-Scoped Permission Denial Registry
+
+struct QueryPermissionBlockRecord: Codable, Equatable {
+    var blocked: Bool
+    var reason: String
+    var blockedAt: TimeInterval
+    var lastUpdatedAt: TimeInterval?
+}
+
+final class QueryPermissionBlockStore {
+    private let prefs: AppPreferences
+    private let blocksKey = "ipc.queryBlocks.v1"
+    private let updatedKey = "ipc.queryUpdated.v1"
+
+    init(prefs: AppPreferences = .shared) {
+        self.prefs = prefs
+    }
+
+    private func loadBlocksMap() -> [String: QueryPermissionBlockRecord] {
+        guard let jsonText = prefs.string(forKey: blocksKey),
+              let data = jsonText.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: QueryPermissionBlockRecord].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func saveBlocksMap(_ map: [String: QueryPermissionBlockRecord]) {
+        if map.isEmpty {
+            prefs.set(nil, forKey: blocksKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(map),
+           let text = String(data: data, encoding: .utf8) {
+            prefs.set(text, forKey: blocksKey)
+        }
+    }
+
+    private func loadUpdatedMap() -> [String: TimeInterval] {
+        guard let jsonText = prefs.string(forKey: updatedKey),
+              let data = jsonText.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: TimeInterval].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func saveUpdatedMap(_ map: [String: TimeInterval]) {
+        if let data = try? JSONEncoder().encode(map),
+           let text = String(data: data, encoding: .utf8) {
+            prefs.set(text, forKey: updatedKey)
+        }
+    }
+
+    func lastUpdatedAt(for query: String) -> TimeInterval? {
+        if let ts = loadUpdatedMap()[query], ts > 0 { return ts }
+        return loadBlocksMap()[query]?.lastUpdatedAt
+    }
+
+    func blockRecord(for query: String) -> QueryPermissionBlockRecord? {
+        guard let rec = loadBlocksMap()[query], rec.blocked else { return nil }
+        return rec
+    }
+
+    func isBlocked(_ query: String) -> Bool {
+        blockRecord(for: query) != nil
+    }
+
+    func recordSuccess(for query: String, at timestamp: TimeInterval = Date().timeIntervalSince1970) {
+        var updated = loadUpdatedMap()
+        updated[query] = timestamp
+        saveUpdatedMap(updated)
+
+        var blocks = loadBlocksMap()
+        if blocks.removeValue(forKey: query) != nil {
+            saveBlocksMap(blocks)
+        }
+    }
+
+    @discardableResult
+    func recordPermissionDenied(
+        for query: String,
+        reason: String,
+        at timestamp: TimeInterval = Date().timeIntervalSince1970
+    ) -> QueryPermissionBlockRecord {
+        let prevUpdated = lastUpdatedAt(for: query)
+        let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rec = QueryPermissionBlockRecord(
+            blocked: true,
+            reason: cleanReason.isEmpty ? "访问权限被拒绝" : cleanReason,
+            blockedAt: timestamp,
+            lastUpdatedAt: prevUpdated
+        )
+        var blocks = loadBlocksMap()
+        blocks[query] = rec
+        saveBlocksMap(blocks)
+        return rec
+    }
+
+    static func formatBlockedDisplay(reason: String, lastUpdatedAt: TimeInterval?) -> String {
+        let clean = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = clean.isEmpty ? "权限被拒绝" : clean
+        let timePart: String
+        if let ts = lastUpdatedAt, ts > 0 {
+            timePart = "上次更新：\(Theme.formatTimestamp(ts))"
+        } else {
+            timePart = "上次更新：暂无记录"
+        }
+        return "\(base)（已暂停自动刷新 · \(timePart)）"
+    }
+}
+
 // MARK: - Core Subprocess IPC
 
 enum LegionCoreError: LocalizedError {
@@ -711,6 +1835,12 @@ enum LegionCoreError: LocalizedError {
     case launchFailed(String)
     case malformedResponse(String)
     case coreRejected(String)
+    case permissionDenied(String)
+
+    var isPermissionDenied: Bool {
+        if case .permissionDenied = self { return true }
+        return false
+    }
 
     var errorDescription: String? {
         switch self {
@@ -724,11 +1854,104 @@ enum LegionCoreError: LocalizedError {
             return "核心返回格式异常：\(detail)"
         case .coreRejected(let err):
             return err.isEmpty ? "核心未返回具体错误原因。" : err
+        case .permissionDenied(let err):
+            return err.isEmpty ? "访问权限被拒绝。" : err
         }
+    }
+
+    static func isPermissionDeniedError(_ error: Error) -> Bool {
+        if let coreErr = error as? LegionCoreError, coreErr.isPermissionDenied {
+            return true
+        }
+        let nsErr = error as NSError
+        if isPermissionNSError(nsErr) {
+            return true
+        }
+        return isPermissionDeniedMessage(error.localizedDescription)
+    }
+
+    static func isPermissionNSError(_ nsErr: NSError) -> Bool {
+        if nsErr.domain == NSPOSIXErrorDomain && (nsErr.code == Int(EACCES) || nsErr.code == Int(EPERM)) {
+            return true
+        }
+        if nsErr.domain == NSCocoaErrorDomain && (nsErr.code == NSFileReadNoPermissionError || nsErr.code == NSFileWriteNoPermissionError) {
+            return true
+        }
+        if let under = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError, isPermissionNSError(under) {
+            return true
+        }
+        return isPermissionDeniedMessage(nsErr.localizedDescription)
+    }
+
+    static func isPermissionDeniedMessage(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.contains("重定向") || trimmed.contains("日常管理权限选项无效") || trimmed.contains("没有授权，本单未发送") {
+            return false
+        }
+        let lower = trimmed.lowercased()
+        let asciiTokens = [
+            "operation not permitted",
+            "permission denied",
+            "permissionerror",
+            "eacces",
+            "eperm",
+            "errsecauthfailed",
+            "user interaction is not allowed",
+        ]
+        if asciiTokens.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        let cnTokens = [
+            "系统凭据库拒绝",
+            "权限被拒",
+            "权限拒绝",
+            "拒绝访问",
+            "访问被拒",
+            "没有访问权限",
+            "无访问权限",
+            "无权限",
+            "权限受限",
+            "文件权限",
+        ]
+        return cnTokens.contains(where: { trimmed.contains($0) })
     }
 }
 
 enum CoreIPC {
+    // A manual confirmation from an earlier launch is never transferable.
+    private static let panelSession = UUID().uuidString
+    #if LEGION_TEST_BUILD
+    nonisolated(unsafe) static var testTransport: (([String: Any], URL) async throws -> Data)?
+    #endif
+
+    static func safeWorkingDirectoryURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        let fm = FileManager.default
+        let dataHome = AppBuildIdentity.effectiveDataHomeURL(environment: environment)
+        if !InstallLocationGate.isProtectedOrTranslocatedPath(dataHome.path, environment: environment) {
+            var st = stat()
+            if Darwin.lstat(dataHome.path, &st) != 0 && errno == ENOENT {
+                try? fm.createDirectory(at: dataHome, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            }
+            if Darwin.lstat(dataHome.path, &st) == 0,
+               (st.st_mode & S_IFMT) == S_IFDIR,
+               fm.isExecutableFile(atPath: dataHome.path) {
+                return dataHome
+            }
+        }
+
+        let tmpDir = fm.temporaryDirectory
+        if !InstallLocationGate.isProtectedOrTranslocatedPath(tmpDir.path, environment: environment) {
+            var tst = stat()
+            if Darwin.lstat(tmpDir.path, &tst) == 0,
+               ((tst.st_mode & S_IFMT) == S_IFDIR || (tst.st_mode & S_IFMT) == S_IFLNK),
+               fm.isExecutableFile(atPath: tmpDir.path) {
+                return tmpDir
+            }
+        }
+        return URL(fileURLWithPath: "/", isDirectory: true)
+    }
+
     static func resolveBinaryPath() throws -> String {
         let fm = FileManager.default
         if let envRaw = ProcessInfo.processInfo.environment["LEGION_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -743,12 +1966,21 @@ enum CoreIPC {
             if fm.isExecutableFile(atPath: candidate) {
                 return candidate
             }
+            var st = stat()
+            if Darwin.lstat(candidate, &st) == 0 {
+                throw LegionCoreError.permissionDenied("核心程序缺少执行或读取权限：\(candidate)")
+            }
             throw LegionCoreError.binaryNotFound("环境变量 LEGION_BIN 路径不可执行或不存在")
         }
 
-        if let bundled = Bundle.main.url(forResource: "legion-open", withExtension: nil)?.path,
-           fm.isExecutableFile(atPath: bundled) {
-            return bundled
+        if let bundled = Bundle.main.url(forResource: "legion-open", withExtension: nil)?.path {
+            if fm.isExecutableFile(atPath: bundled) {
+                return bundled
+            }
+            var st = stat()
+            if Darwin.lstat(bundled, &st) == 0 {
+                throw LegionCoreError.permissionDenied("核心程序缺少执行或读取权限：\(bundled)")
+            }
         }
 
         let execURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments.first ?? "")
@@ -760,8 +1992,14 @@ enum CoreIPC {
             execDir.appendingPathComponent("Resources/legion-open").standardized.path,
         ]
 
-        for path in fallbacks where fm.isExecutableFile(atPath: path) {
-            return path
+        for path in fallbacks {
+            if fm.isExecutableFile(atPath: path) {
+                return path
+            }
+            var st = stat()
+            if Darwin.lstat(path, &st) == 0 {
+                throw LegionCoreError.permissionDenied("核心程序缺少执行或读取权限：\(path)")
+            }
         }
 
         throw LegionCoreError.binaryNotFound("未检测到 Resources/legion-open")
@@ -785,6 +2023,15 @@ enum CoreIPC {
             return d
         }()
 
+        let envSnapshot = ProcessInfo.processInfo.environment
+        let safeCwd = safeWorkingDirectoryURL(environment: envSnapshot)
+
+        #if LEGION_TEST_BUILD
+        if let transport = testTransport {
+            return try await transport(body, safeCwd)
+        }
+        #endif
+
         let binPath = try resolveBinaryPath()
 
         return try await withCheckedThrowingContinuation { continuation in
@@ -792,6 +2039,11 @@ enum CoreIPC {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: binPath)
                 proc.arguments = [] // Never pass user prompts or keys in CLI arguments
+                proc.currentDirectoryURL = safeCwd
+                var childEnv = envSnapshot
+                childEnv["LEGION_PANEL_SESSION"] = panelSession
+                childEnv["LEGION_HOME"] = AppBuildIdentity.effectiveDataHomeURL(environment: envSnapshot).path
+                proc.environment = childEnv
 
                 let stdinPipe = Pipe()
                 let stdoutPipe = Pipe()
@@ -803,7 +2055,11 @@ enum CoreIPC {
                 do {
                     try proc.run()
                 } catch {
-                    continuation.resume(throwing: LegionCoreError.launchFailed(error.localizedDescription))
+                    if LegionCoreError.isPermissionDeniedError(error) {
+                        continuation.resume(throwing: LegionCoreError.permissionDenied("无法启动核心程序（权限被拒绝）：\(error.localizedDescription)"))
+                    } else {
+                        continuation.resume(throwing: LegionCoreError.launchFailed(error.localizedDescription))
+                    }
                     return
                 }
 
@@ -830,7 +2086,11 @@ enum CoreIPC {
                     let errText = String(data: errData, encoding: .utf8)?
                         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let summary = errText.isEmpty ? "退出码 \(proc.terminationStatus)，无 JSON 输出" : String(errText.prefix(240))
-                    continuation.resume(throwing: LegionCoreError.malformedResponse(summary))
+                    if LegionCoreError.isPermissionDeniedMessage(errText) {
+                        continuation.resume(throwing: LegionCoreError.permissionDenied(summary))
+                    } else {
+                        continuation.resume(throwing: LegionCoreError.malformedResponse(summary))
+                    }
                     return
                 }
 
@@ -849,7 +2109,12 @@ enum CoreIPC {
                     }
                 } else {
                     let errMsg = (root["error"] as? String) ?? "操作未成功"
-                    continuation.resume(throwing: LegionCoreError.coreRejected(errMsg))
+                    let flaggedDenied = (root["permissionDenied"] as? Bool == true) || (root["refreshBlocked"] as? Bool == true)
+                    if flaggedDenied || LegionCoreError.isPermissionDeniedMessage(errMsg) {
+                        continuation.resume(throwing: LegionCoreError.permissionDenied(errMsg))
+                    } else {
+                        continuation.resume(throwing: LegionCoreError.coreRejected(errMsg))
+                    }
                 }
             }
         }
@@ -1180,6 +2445,15 @@ final class LegionStore: ObservableObject {
     @Published var stateError: String?
     @Published var actionError: String?
     @Published var noticeMessage: String?
+    @Published var quotaRefreshError: String?
+    @Published var isStateQueryBlocked = false
+    @Published var isSettingsQueryBlocked = false
+    @Published var isRefreshQueryBlocked = false
+    @Published var stateLastUpdatedAt: TimeInterval?
+    @Published var settingsLastUpdatedAt: TimeInterval?
+    @Published var refreshLastUpdatedAt: TimeInterval?
+    @Published var retryingSourceIds: Set<String> = []
+    @Published var isRetryingAllQuota = false
 
     // Floating sidebar UI state (persisted in UserDefaults)
     @Published var isFloatingCollapsed = true
@@ -1312,42 +2586,92 @@ final class LegionStore: ObservableObject {
     private var didAutoOpenEmptyRoster = false
     private var didResolveInitialTab = false
     private let isSelfCheck: Bool
+    let prefs: AppPreferences
+    let queryBlockStore: QueryPermissionBlockStore
 
-    init(isSelfCheck: Bool) {
+    init(isSelfCheck: Bool, prefs: AppPreferences = .shared) {
         self.isSelfCheck = isSelfCheck
-        loadRailPreferences()
+        self.prefs = prefs
+        self.queryBlockStore = QueryPermissionBlockStore(prefs: prefs)
+        loadRailPreferences(prefs: prefs)
+        syncQueryBlockPublishedStates(applyPersistedErrors: true)
     }
 
-    func loadRailPreferences(defaults: UserDefaults = .standard) {
-        if let rawEdge = defaults.string(forKey: "rail.edge"), let e = SidebarEdge(rawValue: rawEdge) {
+    func syncQueryBlockPublishedStates(applyPersistedErrors: Bool = false) {
+        stateLastUpdatedAt = queryBlockStore.lastUpdatedAt(for: "state")
+        settingsLastUpdatedAt = queryBlockStore.lastUpdatedAt(for: "settings")
+        refreshLastUpdatedAt = queryBlockStore.lastUpdatedAt(for: "refresh")
+
+        if let sBlock = queryBlockStore.blockRecord(for: "state") {
+            isStateQueryBlocked = true
+            if applyPersistedErrors || stateError == nil {
+                stateError = QueryPermissionBlockStore.formatBlockedDisplay(
+                    reason: sBlock.reason,
+                    lastUpdatedAt: sBlock.lastUpdatedAt
+                )
+            }
+        } else {
+            isStateQueryBlocked = false
+        }
+
+        if let cfgBlock = queryBlockStore.blockRecord(for: "settings") {
+            isSettingsQueryBlocked = true
+            if applyPersistedErrors || settingsError == nil {
+                settingsError = QueryPermissionBlockStore.formatBlockedDisplay(
+                    reason: cfgBlock.reason,
+                    lastUpdatedAt: cfgBlock.lastUpdatedAt
+                )
+            }
+        } else {
+            isSettingsQueryBlocked = false
+        }
+
+        if let rBlock = queryBlockStore.blockRecord(for: "refresh") {
+            isRefreshQueryBlocked = true
+            if applyPersistedErrors || quotaRefreshError == nil {
+                quotaRefreshError = QueryPermissionBlockStore.formatBlockedDisplay(
+                    reason: rBlock.reason,
+                    lastUpdatedAt: rBlock.lastUpdatedAt
+                )
+            }
+        } else {
+            isRefreshQueryBlocked = false
+        }
+    }
+
+    func loadRailPreferences(prefs: AppPreferences? = nil) {
+        let storePrefs = prefs ?? self.prefs
+        if let rawEdge = storePrefs.string(forKey: "rail.edge"), let e = SidebarEdge(rawValue: rawEdge) {
             railEdge = e
         }
-        if let savedRatio = defaults.object(forKey: "rail.ratio") as? Double {
+        if let savedRatio = storePrefs.object(forKey: "rail.ratio") as? Double {
             railRatio = CGFloat(min(1.0, max(0.0, savedRatio)))
         }
-        if let savedCompact = defaults.object(forKey: "rail.compact") as? Bool {
+        if let savedCompact = storePrefs.object(forKey: "rail.compact") as? Bool {
             railCompact = savedCompact
         }
-        if let savedDim = defaults.object(forKey: "rail.dim") as? Bool {
+        if let savedDim = storePrefs.object(forKey: "rail.dim") as? Bool {
             railDimWhenIdle = savedDim
         }
-        if let savedQuiet = defaults.object(forKey: "rail.quiet") as? Bool {
+        if let savedQuiet = storePrefs.object(forKey: "rail.quiet") as? Bool {
             railReduceMotion = savedQuiet
         }
     }
 
-    func saveRailPreferences(defaults: UserDefaults = .standard) {
-        defaults.set(railEdge.rawValue, forKey: "rail.edge")
-        defaults.set(Double(railRatio), forKey: "rail.ratio")
-        defaults.set(railCompact, forKey: "rail.compact")
-        defaults.set(railDimWhenIdle, forKey: "rail.dim")
-        defaults.set(railReduceMotion, forKey: "rail.quiet")
+    func saveRailPreferences(prefs: AppPreferences? = nil) {
+        let storePrefs = prefs ?? self.prefs
+        storePrefs.set(railEdge.rawValue, forKey: "rail.edge")
+        storePrefs.set(Double(railRatio), forKey: "rail.ratio")
+        storePrefs.set(railCompact, forKey: "rail.compact")
+        storePrefs.set(railDimWhenIdle, forKey: "rail.dim")
+        storePrefs.set(railReduceMotion, forKey: "rail.quiet")
     }
 
     func start() {
+        LeadConfirmCenter.shared.start()
         Task {
-            async let stateLoad: Void = refreshState(isBackgroundPoll: false)
-            async let settingsLoad: Void = loadSettings(preserveErrors: true)
+            async let stateLoad: Void = refreshState(isBackgroundPoll: false, manual: false)
+            async let settingsLoad: Void = loadSettings(preserveErrors: true, manual: false)
             _ = await (stateLoad, settingsLoad)
             resolveInitialTabIfNeeded()
         }
@@ -1355,12 +2679,93 @@ final class LegionStore: ObservableObject {
         let timer = Timer(timeInterval: 6.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in
-                await self.refreshState(isBackgroundPoll: true)
-                if !self.isSelfCheck && !self.state.sources.isEmpty { _ = try? await CoreIPC.send(["op": "refresh"]) }
+                await self.refreshState(isBackgroundPoll: true, manual: false)
+                await self.performBackgroundQuotaRefresh()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
+    }
+
+    func performBackgroundQuotaRefresh() async {
+        guard !isSelfCheck, !state.sources.isEmpty else { return }
+        if let rec = queryBlockStore.blockRecord(for: "refresh") {
+            isRefreshQueryBlocked = true
+            quotaRefreshError = QueryPermissionBlockStore.formatBlockedDisplay(
+                reason: rec.reason,
+                lastUpdatedAt: rec.lastUpdatedAt
+            )
+            return
+        }
+        // Only send background refresh when at least one source is not blocked; never pass manual in background.
+        guard state.sources.contains(where: { !$0.refreshBlocked }) else { return }
+        do {
+            _ = try await CoreIPC.send(["op": "refresh"])
+            queryBlockStore.recordSuccess(for: "refresh")
+            if isRefreshQueryBlocked {
+                quotaRefreshError = nil
+            }
+            syncQueryBlockPublishedStates()
+        } catch {
+            if LegionCoreError.isPermissionDeniedError(error) {
+                let rec = queryBlockStore.recordPermissionDenied(for: "refresh", reason: error.localizedDescription)
+                quotaRefreshError = QueryPermissionBlockStore.formatBlockedDisplay(
+                    reason: rec.reason,
+                    lastUpdatedAt: rec.lastUpdatedAt
+                )
+                syncQueryBlockPublishedStates()
+            }
+        }
+    }
+
+    func manualRetryAllQuotaRefresh() async {
+        guard !isRetryingAllQuota else { return }
+        isRetryingAllQuota = true
+        defer { isRetryingAllQuota = false }
+
+        do {
+            _ = try await CoreIPC.send(["op": "refresh"])
+            queryBlockStore.recordSuccess(for: "refresh")
+            quotaRefreshError = nil
+            syncQueryBlockPublishedStates()
+            await refreshState(isBackgroundPoll: false, manual: false)
+        } catch {
+            if LegionCoreError.isPermissionDeniedError(error) {
+                let rec = queryBlockStore.recordPermissionDenied(for: "refresh", reason: error.localizedDescription)
+                quotaRefreshError = QueryPermissionBlockStore.formatBlockedDisplay(
+                    reason: rec.reason,
+                    lastUpdatedAt: rec.lastUpdatedAt
+                )
+                syncQueryBlockPublishedStates()
+            } else {
+                quotaRefreshError = error.localizedDescription
+            }
+        }
+    }
+
+    func manualRetrySourceQuota(sourceId: String) async {
+        let cleanId = sourceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, !retryingSourceIds.contains(cleanId) else { return }
+        retryingSourceIds.insert(cleanId)
+        defer { retryingSourceIds.remove(cleanId) }
+
+        do {
+            let raw = try await CoreIPC.send(["op": "refresh", "id": cleanId, "manual": true])
+            queryBlockStore.recordSuccess(for: "refresh")
+            quotaRefreshError = nil
+            syncQueryBlockPublishedStates()
+            if let obj = (try? JSONSerialization.jsonObject(with: raw, options: [])) as? [String: Any],
+               obj["sources"] != nil,
+               let decoded = try? JSONDecoder().decode(LegionState.self, from: raw) {
+                if self.state != decoded {
+                    self.state = decoded
+                }
+            }
+            await refreshState(isBackgroundPoll: false, manual: false)
+        } catch {
+            quotaRefreshError = error.localizedDescription
+            await refreshState(isBackgroundPoll: false, manual: false)
+        }
     }
 
     private func resolveInitialTabIfNeeded() {
@@ -1456,7 +2861,23 @@ final class LegionStore: ObservableObject {
 
     // MARK: State Polling
 
-    func refreshState(isBackgroundPoll: Bool = false) async {
+    func refreshState(isBackgroundPoll: Bool = false, manual: Bool = false) async {
+        if !manual, let rec = queryBlockStore.blockRecord(for: "state") {
+            self.isStateQueryBlocked = true
+            self.stateError = QueryPermissionBlockStore.formatBlockedDisplay(
+                reason: rec.reason,
+                lastUpdatedAt: rec.lastUpdatedAt
+            )
+            self.hasLoadedOnce = true
+            if !didAutoOpenEmptyRoster {
+                didAutoOpenEmptyRoster = true
+                if state.members.isEmpty && !isSelfCheck {
+                    onOpenManagerRequested?()
+                }
+            }
+            return
+        }
+
         if isPollingState {
             if !isBackgroundPoll {
                 needsFollowUpRefresh = true
@@ -1468,8 +2889,10 @@ final class LegionStore: ObservableObject {
             isPollingState = false
             if needsFollowUpRefresh {
                 needsFollowUpRefresh = false
-                Task { @MainActor in
-                    await self.refreshState(isBackgroundPoll: false)
+                if !queryBlockStore.isBlocked("state") {
+                    Task { @MainActor in
+                        await self.refreshState(isBackgroundPoll: false, manual: false)
+                    }
                 }
             }
         }
@@ -1477,6 +2900,8 @@ final class LegionStore: ObservableObject {
         do {
             let raw = try await CoreIPC.send(["op": "state", "localView": true])
             let decoded = try JSONDecoder().decode(LegionState.self, from: raw)
+            queryBlockStore.recordSuccess(for: "state")
+            syncQueryBlockPublishedStates()
             if self.state != decoded {
                 self.state = decoded
             }
@@ -1503,7 +2928,16 @@ final class LegionStore: ObservableObject {
                 }
             }
         } catch {
-            self.stateError = error.localizedDescription
+            if LegionCoreError.isPermissionDeniedError(error) {
+                let rec = queryBlockStore.recordPermissionDenied(for: "state", reason: error.localizedDescription)
+                self.stateError = QueryPermissionBlockStore.formatBlockedDisplay(
+                    reason: rec.reason,
+                    lastUpdatedAt: rec.lastUpdatedAt
+                )
+                syncQueryBlockPublishedStates()
+            } else {
+                self.stateError = error.localizedDescription
+            }
             self.hasLoadedOnce = true
             if !didAutoOpenEmptyRoster {
                 didAutoOpenEmptyRoster = true
@@ -2190,7 +3624,17 @@ final class LegionStore: ObservableObject {
 
     // MARK: Setup, Pause, Policy, Rules & Plan APIs
 
-    func loadSettings(preserveErrors: Bool = false) async {
+    func loadSettings(preserveErrors: Bool = false, manual: Bool = false) async {
+        if !manual, let rec = queryBlockStore.blockRecord(for: "settings") {
+            self.isSettingsQueryBlocked = true
+            self.settingsError = QueryPermissionBlockStore.formatBlockedDisplay(
+                reason: rec.reason,
+                lastUpdatedAt: rec.lastUpdatedAt
+            )
+            self.hasLoadedSettings = true
+            return
+        }
+
         guard !isLoadingSettings else { return }
         isLoadingSettings = true
         if !preserveErrors {
@@ -2201,6 +3645,8 @@ final class LegionStore: ObservableObject {
         do {
             let raw = try await CoreIPC.send(["op": "settings"])
             let decoded = try JSONDecoder().decode(SettingsData.self, from: raw)
+            queryBlockStore.recordSuccess(for: "settings")
+            syncQueryBlockPublishedStates()
             if let old = settings, old.rev != decoded.rev {
                 self.activePlan = nil
                 self.latestPlanToken = ""
@@ -2215,7 +3661,16 @@ final class LegionStore: ObservableObject {
             resolveInitialTabIfNeeded()
         } catch {
             self.hasLoadedSettings = true
-            self.settingsError = error.localizedDescription
+            if LegionCoreError.isPermissionDeniedError(error) {
+                let rec = queryBlockStore.recordPermissionDenied(for: "settings", reason: error.localizedDescription)
+                self.settingsError = QueryPermissionBlockStore.formatBlockedDisplay(
+                    reason: rec.reason,
+                    lastUpdatedAt: rec.lastUpdatedAt
+                )
+                syncQueryBlockPublishedStates()
+            } else {
+                self.settingsError = error.localizedDescription
+            }
         }
     }
 
@@ -2772,14 +4227,22 @@ final class LegionStore: ObservableObject {
                 guard !ticket.isEmpty else {
                     throw LegionCoreError.malformedResponse("核心未返回有效预览凭据 ticket")
                 }
-                self.pendingPreview = PreviewTicket(
+                guard summary.contains("\n\n实际发送全文\n") else {
+                    throw LegionCoreError.malformedResponse("没有完整发送预览，已停止派单。")
+                }
+                let proposed = PreviewTicket(
                     ticket: ticket,
-                    summary: summary.isEmpty ? "核心未提供附加摘要，请核对无误后确认执行。" : summary,
+                    summary: summary,
                     kind: chosenKind,
                     requestedMemberName: memberDisplay,
                     promptPreview: String(promptText.prefix(120)),
                     sealedLeadDraft: chosenKind == "blind" ? sealedDraft : ""
                 )
+                if obj["configured"] as? Bool == true {
+                    self.runOrder(proposed)
+                } else {
+                    self.pendingPreview = proposed
+                }
             } catch {
                 self.actionError = error.localizedDescription
             }
@@ -2826,9 +4289,12 @@ final class LegionStore: ObservableObject {
                     throw LegionCoreError.malformedResponse("核心未返回有效预览凭据 ticket")
                 }
                 self.detailProjectId = nil
-                self.pendingPreview = PreviewTicket(
+                guard summary.contains("\n\n实际发送全文\n") else {
+                    throw LegionCoreError.malformedResponse("没有完整发送预览，已停止派单。")
+                }
+                let proposed = PreviewTicket(
                     ticket: ticket,
-                    summary: summary.isEmpty ? "请核对子项信息后确认派单。" : summary,
+                    summary: summary,
                     kind: "work",
                     requestedMemberName: memberDisplay,
                     promptPreview: String(promptText.prefix(120)),
@@ -2836,6 +4302,11 @@ final class LegionStore: ObservableObject {
                     partTitle: part.title,
                     returnToProjectId: previousProjectSheet
                 )
+                if obj["configured"] as? Bool == true {
+                    self.runOrder(proposed)
+                } else {
+                    self.pendingPreview = proposed
+                }
             } catch {
                 self.actionError = error.localizedDescription
             }
@@ -2864,15 +4335,23 @@ final class LegionStore: ObservableObject {
                     throw LegionCoreError.malformedResponse("核心未返回有效返工凭据 ticket")
                 }
                 self.detailJobId = nil
-                self.pendingPreview = PreviewTicket(
+                guard summary.contains("\n\n实际发送全文\n") else {
+                    throw LegionCoreError.malformedResponse("没有完整发送预览，已停止派单。")
+                }
+                let proposed = PreviewTicket(
                     ticket: ticket,
-                    summary: summary.isEmpty ? "返工仅补未完成缺口，请核对后确认派单。" : summary,
+                    summary: summary,
                     kind: job.kind.isEmpty ? "work" : job.kind,
                     requestedMemberName: job.name.isEmpty ? job.model : job.name,
                     promptPreview: "返工 #\(job.id)",
                     isRetry: true,
                     returnToJobId: previousJobSheet
                 )
+                if obj["configured"] as? Bool == true {
+                    self.runOrder(proposed)
+                } else {
+                    self.pendingPreview = proposed
+                }
             } catch {
                 self.actionError = error.localizedDescription
             }
@@ -2881,6 +4360,7 @@ final class LegionStore: ObservableObject {
 
     func cancelPendingPreview() {
         guard let preview = pendingPreview else { return }
+        Task { _ = try? await CoreIPC.send(["op": "discard_preview", "ticket": preview.ticket]) }
         let prevJob = preview.returnToJobId
         let prevProj = preview.returnToProjectId
         pendingPreview = nil
@@ -2892,7 +4372,12 @@ final class LegionStore: ObservableObject {
     }
 
     func confirmAndRunOrder(_ preview: PreviewTicket) {
+        guard pendingPreview?.ticket == preview.ticket else { return }
         pendingPreview = nil
+        runOrder(preview)
+    }
+
+    private func runOrder(_ preview: PreviewTicket) {
         if !preview.isRetry && preview.projectTitle.isEmpty {
             isComposerExpanded = false
             draftPrompt = ""
@@ -3032,7 +4517,7 @@ final class LegionStore: ObservableObject {
                 if let pid = created?.id, !pid.isEmpty {
                     self.detailProjectId = pid
                 }
-                self.noticeMessage = "已创建拆单计划「\(cleanTitle)」（未自动发送请求，请逐单预览确认）。"
+                self.noticeMessage = "已创建拆单计划「\(cleanTitle)」，尚未派单。"
             } catch {
                 self.actionError = error.localizedDescription
             }
@@ -3102,6 +4587,26 @@ final class LegionStore: ObservableObject {
             } catch {
                 actionError = error.localizedDescription
             }
+        }
+    }
+
+    func retrySave(_ job: JobItem, chooseFolder: Bool) {
+        var request: [String: Any] = ["op": "save_reply", "id": job.id]
+        if chooseFolder {
+            let picker = NSOpenPanel()
+            picker.canChooseFiles = false
+            picker.canChooseDirectories = true
+            picker.allowsMultipleSelection = false
+            picker.prompt = "保存到这里"
+            guard picker.runModal() == .OK, let url = picker.url else { return }
+            request["folder"] = url.resolvingSymlinksInPath().path
+        }
+        Task {
+            do {
+                _ = try await CoreIPC.send(request)
+                noticeMessage = "交回已保存，没有重新派单。"
+                await refreshState()
+            } catch { actionError = error.localizedDescription }
         }
     }
 
@@ -4489,10 +5994,31 @@ struct RailPopoverView: View {
 
     private var quotaBody: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let qErr = store.quotaRefreshError, store.isRefreshQueryBlocked {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(qErr)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.warnText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(store.isRetryingAllQuota ? "重试中" : "手动重试") {
+                        Task { await store.manualRetryAllQuotaRefresh() }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .disabled(store.isRetryingAllQuota)
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.warnBg))
+            }
             if mergedSources.isEmpty {
                 Text("暂无已连接来源。").font(.system(size: 12.5)).foregroundStyle(Theme.textSub).padding(.vertical, 10)
             } else {
                 ForEach(mergedSources) { src in
+                    let isRetrying = store.retryingSourceIds.contains(src.id)
+                    let updatedText = (src.checked != nil) ? "上次更新：\(Theme.formatTimestamp(src.checked))" : "上次更新：暂无记录"
+                    let reasonText = src.refreshReason.trimmingCharacters(in: .whitespacesAndNewlines)
                     HStack(spacing: 11) {
                         QuotaRingView(percent: Theme.parsePercent(src.quota), quotaText: src.quota, size: 40)
                         VStack(alignment: .leading, spacing: 2) {
@@ -4505,6 +6031,26 @@ struct RailPopoverView: View {
                             Text(src.quota.isEmpty ? "未知" : src.quota)
                                 .font(.system(size: 12)).foregroundStyle(Theme.textSub)
                                 .fixedSize(horizontal: false, vertical: true)
+                            if src.refreshBlocked {
+                                HStack(spacing: 6) {
+                                    Text((reasonText.isEmpty ? "权限受限，已暂停自动刷新" : reasonText) + " · " + updatedText)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Theme.warnText)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 4)
+                                    Button(isRetrying ? "重试中" : "手动重试") {
+                                        Task { await store.manualRetrySourceQuota(sourceId: src.id) }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Theme.accent)
+                                    .disabled(isRetrying)
+                                }
+                            } else if src.checked != nil {
+                                Text(updatedText)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Theme.textSub)
+                            }
                         }
                     }
                     .padding(10).background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Theme.headBg))
@@ -4694,7 +6240,7 @@ struct ManagerWindowView: View {
                 preview: preview,
                 onCancel: { store.cancelPendingPreview() },
                 onConfirm: { store.confirmAndRunOrder(preview) }
-            )
+            ).interactiveDismissDisabled()
         }
         .sheet(item: $store.pendingMemberConfirm) { confirm in
             MemberConfirmSheetView(
@@ -4807,9 +6353,9 @@ struct ManagerWindowView: View {
 
             Button {
                 Task {
-                    await store.refreshState()
+                    await store.refreshState(isBackgroundPoll: false, manual: true)
                     if store.managerTab == .setup || store.managerTab == .rules || store.managerTab == .overview {
-                        await store.loadSettings(preserveErrors: true)
+                        await store.loadSettings(preserveErrors: true, manual: true)
                     }
                 }
             } label: {
@@ -4891,9 +6437,9 @@ struct ManagerWindowView: View {
                     .foregroundStyle(Theme.errText)
                     .textSelection(.enabled)
                 Spacer()
-                Button("重试") {
+                Button(store.isStateQueryBlocked ? "手动重试" : "重试") {
                     store.actionError = nil
-                    Task { await store.refreshState() }
+                    Task { await store.refreshState(isBackgroundPoll: false, manual: true) }
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 13, weight: .semibold))
@@ -5216,9 +6762,32 @@ struct ManagerWindowView: View {
 
                                 Spacer()
 
-                                Text("额度：\(src.quota)")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(Theme.textSub)
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("额度：\(src.quota)")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(Theme.textSub)
+                                    if src.refreshBlocked {
+                                        let reasonText = src.refreshReason.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let updatedText = (src.checked != nil) ? "上次更新：\(Theme.formatTimestamp(src.checked))" : "上次更新：暂无记录"
+                                        HStack(spacing: 6) {
+                                            Text((reasonText.isEmpty ? "权限受限，已暂停自动刷新" : reasonText) + " · " + updatedText)
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(Theme.warnText)
+                                                .lineLimit(1)
+                                            Button(store.retryingSourceIds.contains(src.id) ? "重试中" : "手动重试") {
+                                                Task { await store.manualRetrySourceQuota(sourceId: src.id) }
+                                            }
+                                            .buttonStyle(.plain)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(Theme.blue)
+                                            .disabled(store.retryingSourceIds.contains(src.id))
+                                        }
+                                    } else if let ts = src.checked {
+                                        Text("上次更新：\(Theme.formatTimestamp(ts))")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(Theme.textSub)
+                                    }
+                                }
 
                                 HStack(spacing: 6) {
                                     Text("并发上限")
@@ -5525,7 +7094,7 @@ private struct WorkshopTasks: View {
                 Text(reason).foregroundStyle(Theme.warnText).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            Button("预览派单") { store.previewOrder() }.buttonStyle(WorkshopAction(primary: true)).disabled(
+            Button("派单") { store.previewOrder() }.buttonStyle(WorkshopAction(primary: true)).disabled(
                 store.isPreviewing || store.draftPrompt.isEmpty || store.dispatchBlockReason != nil)
         }
     }
@@ -5545,7 +7114,7 @@ private struct WorkshopTasks: View {
         HStack {
             Button("＋ 添加子项") { store.projectDraftParts.append(DraftProjectPart()) }.buttonStyle(WorkshopAction())
             Spacer()
-            Text("创建后逐项确认，不自动发送").foregroundStyle(Theme.textSub)
+            Text("建计划不会发单，派单时按已配置分工执行").foregroundStyle(Theme.textSub)
             Button("保存计划") { store.createProject() }.buttonStyle(WorkshopAction(primary: true)).disabled(
                 store.isCreatingProject)
         }
@@ -5577,7 +7146,7 @@ private struct WorkshopTasks: View {
                     if let j = store.state.jobs.first(where: { $0.id == part.job }), !j.canReassign {
                         Button("查看子单") { open(j) }.buttonStyle(WorkshopAction())
                     } else {
-                        Button(part.job.isEmpty ? "预览派单" : "预览另派") {
+                        Button(part.job.isEmpty ? "派单" : "预览另派") {
                             store.previewProjectPart(
                                 project: p, part: part, memberId: store.planWorker, tier: store.planTier)
                         }.buttonStyle(WorkshopAction()).disabled(
@@ -5658,8 +7227,12 @@ private struct WorkshopTasks: View {
                     }
                 }
                 if j.isInFlight { Button("请求取消") { store.cancelJob(j.id) } }
-                if j.isPendingResolve { Button("已核对服务端并结单") { store.resolveJob(j.id) } }
-                if j.isAwaitingRework { Button("预览原人返工") { store.retryPreviewJob(j) } }
+                if j.savePending {
+                    Button("重试保存") { store.retrySave(j, chooseFolder: false) }
+                    Button("重新选择文件夹") { store.retrySave(j, chooseFolder: true) }
+                    Button("放弃另存并结单") { store.resolveJob(j.id) }
+                } else if j.isPendingResolve { Button("已核对服务端并结单") { store.resolveJob(j.id) } }
+                if j.isAwaitingRework { Button("交给原人返工") { store.retryPreviewJob(j) } }
                 if j.needsLeadDecision { Button("补核通过") { store.beginAssessJob(j, decision: "approve") } }
                 if j.needsLeadDecision || j.isAwaitingRework {
                     Button("终止本单") { store.beginAssessJob(j, decision: "stop") }
@@ -5882,7 +7455,7 @@ struct PreviewConfirmSheetView: View {
                 Image(systemName: "shield.lefthalf.filled.badge.checkmark")
                     .font(.system(size: 20))
                     .foregroundStyle(Theme.blue)
-                Text("派单二次确认 · 核对请求模型与费用")
+                Text("确认派单 · 核对接收方和费用")
                     .font(.system(size: 17, weight: .bold))
                 Spacer()
             }
@@ -5891,13 +7464,14 @@ struct PreviewConfirmSheetView: View {
                 Text("任务类型：\(Theme.kindDisplay(preview.kind))　·　您的请求：\(preview.requestedMemberName)")
                     .font(.system(size: 12.5))
                     .foregroundStyle(Theme.textSub)
-                Text("请仔细核对下方核心返回的请求模型与可能产生的接口/套餐计费提示，确认无误后再启动执行：")
+                Text("下方可滚动查看发送全文。取消不会发出本单。")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Theme.warnText)
             }
 
             ScrollView(.vertical, showsIndicators: true) {
-                Text(preview.summary)
+                Text(verbatim: preview.summary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .font(.system(size: 13.5))
                     .foregroundStyle(Theme.textMain)
                     .textSelection(.enabled)
@@ -5930,7 +7504,7 @@ struct PreviewConfirmSheetView: View {
                 Button {
                     onConfirm()
                 } label: {
-                    Text("确认请求模型与费用，立即派单")
+                    Text("仅发送本单")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(Color.white)
                         .padding(.horizontal, 16)
@@ -7303,8 +8877,8 @@ struct SetupTabContentView: View {
                     .foregroundStyle(Theme.errText)
                     .textSelection(.enabled)
                 Spacer()
-                Button("重新读取") {
-                    Task { await store.loadSettings() }
+                Button(store.isSettingsQueryBlocked ? "手动重试" : "重新读取") {
+                    Task { await store.loadSettings(preserveErrors: false, manual: true) }
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 12.5, weight: .semibold))
@@ -7675,7 +9249,7 @@ struct SetupTabContentView: View {
                                         store.requestQuote()
                                     }
                                 )).toggleStyle(.checkbox).font(.system(size: 13, weight: .semibold))
-                                Text("仅限工坊新开的反重力会话。读规则、查进度、建计划、登记验收和保存合稿。派单和重发仍需确认。")
+                                Text("仅限工坊新开的反重力会话。读规则、查进度、建计划、登记验收和保存合稿。按已配置的分工直接执行普通文字单，额外费用会另问。")
                                     .font(.system(size: 12)).foregroundStyle(Theme.textSub)
                                     .fixedSize(horizontal: false, vertical: true).padding(.leading, 20)
                             }.disabled(store.isPlanBusy)
@@ -8578,6 +10152,40 @@ struct QuotaDetailsSheetView: View {
                     .foregroundStyle(Theme.textSub)
             }
 
+            if let qErr = store.quotaRefreshError {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Theme.warnText)
+                    Text(qErr)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.warnText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    if store.isRefreshQueryBlocked {
+                        Button(store.isRetryingAllQuota ? "重试中..." : "手动重试") {
+                            Task { await store.manualRetryAllQuotaRefresh() }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .disabled(store.isRetryingAllQuota)
+                    } else {
+                        Button("关闭") {
+                            store.quotaRefreshError = nil
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textSub)
+                    }
+                }
+                .padding(11)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Theme.warnBg)
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.warnBorder, lineWidth: 1))
+                )
+            }
+
             if store.state.sources.isEmpty {
                 Text("当前尚未添加任何连接来源。")
                     .font(.system(size: 13.5))
@@ -8588,9 +10196,12 @@ struct QuotaDetailsSheetView: View {
                     VStack(spacing: 10) {
                         ForEach(store.state.sources) { src in
                             let pct = Theme.parsePercent(src.quota)
+                            let isRetrying = store.retryingSourceIds.contains(src.id)
+                            let updatedText = (src.checked != nil) ? "上次更新：\(Theme.formatTimestamp(src.checked))" : "上次更新：暂无记录"
+                            let reasonText = src.refreshReason.trimmingCharacters(in: .whitespacesAndNewlines)
                             HStack(spacing: 13) {
                                 QuotaRingView(percent: pct, quotaText: src.quota, size: 48)
-                                VStack(alignment: .leading, spacing: 3) {
+                                VStack(alignment: .leading, spacing: 4) {
                                     HStack {
                                         Text(src.name.isEmpty ? src.kind : src.name)
                                             .font(.system(size: 14, weight: .bold))
@@ -8603,6 +10214,40 @@ struct QuotaDetailsSheetView: View {
                                         .font(.system(size: 12.5))
                                         .foregroundStyle(Theme.textSub)
                                         .fixedSize(horizontal: false, vertical: true)
+                                    if src.refreshBlocked {
+                                        HStack(alignment: .center, spacing: 8) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(reasonText.isEmpty ? "权限被拒绝，已暂停自动刷新" : reasonText)
+                                                    .font(.system(size: 12, weight: .medium))
+                                                    .foregroundStyle(Theme.warnText)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                                Text(updatedText)
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundStyle(Theme.textSub)
+                                            }
+                                            Spacer()
+                                            Button(isRetrying ? "重试中..." : "手动重试") {
+                                                Task { await store.manualRetrySourceQuota(sourceId: src.id) }
+                                            }
+                                            .buttonStyle(.plain)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(Color.white)
+                                            .padding(.horizontal, 11)
+                                            .padding(.vertical, 5)
+                                            .background(Capsule(style: .continuous).fill(Theme.espresso))
+                                            .disabled(isRetrying)
+                                        }
+                                        .padding(8)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(Theme.warnBg)
+                                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Theme.warnBorder, lineWidth: 1))
+                                        )
+                                    } else if src.checked != nil {
+                                        Text(updatedText)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(Theme.textSub)
+                                    }
                                 }
                             }
                             .padding(12)
@@ -8610,7 +10255,7 @@ struct QuotaDetailsSheetView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 280)
+                .frame(maxHeight: 320)
             }
 
             Text("仅在来源具有明确百分比分母时绘制比例环；积分无总额或未知时仅展示原始数值或未知，绝不伪造余额比例。")
@@ -8880,6 +10525,30 @@ struct RulesTabView: View {
                     .foregroundStyle(canTriggerRestoreAll ? Theme.accent : Theme.textSub.opacity(0.55))
                     .disabled(!canTriggerRestoreAll)
                 }
+            }
+
+            if let sErr = store.settingsError {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .foregroundStyle(Theme.errText)
+                    Text(sErr)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.errText)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button(store.isSettingsQueryBlocked ? "手动重试" : "重新读取") {
+                        Task { await store.loadSettings(preserveErrors: false, manual: true) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                }
+                .padding(13)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Theme.errBg)
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.errBorder, lineWidth: 1))
+                )
             }
 
             if let rErr = store.ruleError {
@@ -9374,7 +11043,7 @@ private final class RailPopoverPanel: NSPanel {
 
 final class FloatingOverlayWindow: NSPanel {
     let store: LegionStore
-    private let defaults: UserDefaults
+    private let prefs: AppPreferences
     private let popover: RailPopoverPanel
     private var measuredPopoverHeight: CGFloat = 218
     private var isDragging = false
@@ -9385,11 +11054,12 @@ final class FloatingOverlayWindow: NSPanel {
     private var appSwitch: NSObjectProtocol?
     private var revealOnly = false
 
-    init(store: LegionStore, defaults: UserDefaults = .standard) {
+    init(store: LegionStore, prefs: AppPreferences? = nil) {
         self.store = store
-        self.defaults = defaults
-        store.loadRailPreferences(defaults: defaults)
-        store.pinPanel = defaults.object(forKey: "panel.pin") as? Bool ?? true
+        let resolvedPrefs = prefs ?? store.prefs
+        self.prefs = resolvedPrefs
+        store.loadRailPreferences(prefs: resolvedPrefs)
+        store.pinPanel = resolvedPrefs.object(forKey: "panel.pin") as? Bool ?? true
         store.isFloatingCollapsed = (store.railPanelMode == nil)
 
         let vis = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -9511,7 +11181,7 @@ final class FloatingOverlayWindow: NSPanel {
             : ((v.maxY - inset - sz.height) - (c.y - sz.height / 2)) / max(1, v.height - 2 * inset - sz.height)
         store.railEdge = edge
         store.railRatio = min(1, max(0, ratio))
-        store.saveRailPreferences(defaults: defaults)
+        store.saveRailPreferences(prefs: prefs)
         relayout(animated: !store.railReduceMotion, on: targetScreen)
     }
 
@@ -9704,7 +11374,7 @@ final class FloatingOverlayWindow: NSPanel {
 
     func setPinned(_ pin: Bool) {
         if store.pinPanel != pin { store.pinPanel = pin }
-        defaults.set(pin, forKey: "panel.pin")
+        prefs.set(pin, forKey: "panel.pin")
         stopWatchingOutside()
         let lvl = pin ? NSWindow.Level.statusBar : NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
         let beh: NSWindow.CollectionBehavior = pin ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary] : [.canJoinAllSpaces, .stationary, .ignoresCycle]
@@ -9920,23 +11590,2104 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func menuRefresh() {
-        Task { await store.refreshState() }
+        Task { await store.refreshState(isBackgroundPoll: false, manual: true) }
+    }
+}
+
+// MARK: - Single-Page Protected Location Install Guide (Zero Background / Zero Protected Resource Reads)
+
+@MainActor
+final class InstallGuideModel: ObservableObject {
+    let gate: StartupGateDecision
+    let sourceBundlePathOverride: String?
+    let userHomePath: String
+    let expectedBundleID: String
+    private let openAppHandler: (URL) async throws -> Void
+    private let terminateHandler: () -> Void
+
+    @Published var destinationStatus: DestinationInstallStatus
+    @Published var isWorking = false
+    @Published var errorMessage: String?
+
+    init(
+        gate: StartupGateDecision,
+        sourceBundlePathOverride: String? = nil,
+        userHomePath: String? = nil,
+        expectedBundleID: String = AppBuildIdentity.expectedBundleIdentifier,
+        openAppHandler: ((URL) async throws -> Void)? = nil,
+        terminateHandler: (() -> Void)? = nil
+    ) {
+        self.gate = gate
+        self.sourceBundlePathOverride = sourceBundlePathOverride
+        #if LEGION_TEST_BUILD
+        self.userHomePath = userHomePath ?? AppBuildIdentity.isolatedTestHomePath()
+        #else
+        self.userHomePath = userHomePath ?? AppBuildIdentity.realUserHomePath()
+        #endif
+        self.expectedBundleID = expectedBundleID
+        self.destinationStatus = gate.initialDestinationStatus
+        self.openAppHandler = openAppHandler ?? { appURL in
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                if let running = NSRunningApplication.runningApplications(withBundleIdentifier: AppBuildIdentity.expectedBundleIdentifier).first(where: {
+                    $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && $0.bundleURL?.resolvingSymlinksInPath().path == appURL.resolvingSymlinksInPath().path
+                }) {
+                    running.activate(options: [])
+                    cont.resume(returning: ())
+                    return
+                }
+                cfg.createsNewApplicationInstance = true
+                #if LEGION_TEST_BUILD
+                cfg.environment = ProcessInfo.processInfo.environment
+                #endif
+                NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { opened, err in
+                    if let err {
+                        cont.resume(throwing: BundleInstallError.openFailed("启动已安装应用失败：\(err.localizedDescription)"))
+                    } else if opened?.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path != appURL.resolvingSymlinksInPath().standardizedFileURL.path {
+                        cont.resume(throwing: BundleInstallError.openFailed("未能打开已安装的版本。请从应用程序中打开。"))
+                    } else {
+                        cont.resume(returning: ())
+                    }
+                }
+            }
+        }
+        self.terminateHandler = terminateHandler ?? {
+            NSApp.terminate(nil)
+        }
+    }
+
+    var primaryButtonTitle: String {
+        switch destinationStatus {
+        case .installedValid:
+            return "打开已安装版"
+        case .notInstalled:
+            return "安装并打开"
+        case .conflict:
+            return "重新检查"
+        }
+    }
+
+    func refreshDestinationStatus() {
+        destinationStatus = BundleInstaller.inspectDestinationStatus(
+            targetAppURL: gate.targetAppURL,
+            applicationsDirURL: gate.applicationsDirURL,
+            userHomePath: userHomePath,
+            expectedBundleID: expectedBundleID
+        )
+    }
+
+    func cancelAndQuit() {
+        terminateHandler()
+    }
+
+    func performPrimaryAction() async {
+        guard !isWorking else { return }
+        errorMessage = nil
+        refreshDestinationStatus()
+
+        switch destinationStatus {
+        case .conflict:
+            return
+
+        case .installedValid:
+            isWorking = true
+            defer { isWorking = false }
+            do {
+                let verifiedURL = try BundleInstaller.verifyInstalledBeforeOpen(
+                    targetAppURL: gate.targetAppURL,
+                    applicationsDirURL: gate.applicationsDirURL,
+                    userHomePath: userHomePath,
+                    expectedBundleID: expectedBundleID
+                )
+                try await openAppHandler(verifiedURL)
+                terminateHandler()
+            } catch {
+                refreshDestinationStatus()
+                errorMessage = error.localizedDescription
+            }
+
+        case .notInstalled:
+            isWorking = true
+            defer { isWorking = false }
+            let rawSource = sourceBundlePathOverride
+                ?? InstallLocationGate.deriveEnclosingAppBundlePath(from: InstallLocationGate.currentProcessExecutablePath())
+                ?? gate.detectedPath
+            let appsDir = gate.applicationsDirURL
+            let homePath = userHomePath
+            let bundleID = expectedBundleID
+            do {
+                let installedURL = try await Task.detached(priority: .userInitiated) {
+                    try BundleInstaller.installVerifiedBundle(
+                        from: URL(fileURLWithPath: rawSource, isDirectory: true),
+                        to: appsDir,
+                        userHomePath: homePath,
+                        expectedBundleID: bundleID
+                    )
+                }.value
+                try await openAppHandler(installedURL)
+                terminateHandler()
+            } catch {
+                refreshDestinationStatus()
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+struct InstallGuideView: View {
+    @ObservedObject var model: InstallGuideModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Theme.heroGoldBg)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Theme.heroGoldBorder, lineWidth: 1)
+                        )
+                    Text("河")
+                        .font(.system(size: 21, weight: .heavy))
+                        .foregroundStyle(Theme.espresso)
+                }
+                .frame(width: 42, height: 42)
+                .accessibilityLabel(AppBuildIdentity.appDisplayName)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(AppBuildIdentity.appDisplayName)
+                        .font(.system(size: 20, weight: .heavy))
+                        .foregroundStyle(Theme.textMain)
+                    Text("安装后再打开，减少重复询问")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.textSub)
+                }
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("当前启动位置：\(model.gate.reasonSummary)")
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundStyle(Theme.textMain)
+                Text("后台查询已暂停。把河狸工坊放进「应用程序」后，日常刷新就不用从这里读取文件。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textSub)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider().overlay(Theme.border.opacity(0.6))
+                Text("安装到 \(model.gate.targetAppURL.path)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.textSub)
+                    .textSelection(.enabled)
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Theme.cardBg)
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.border, lineWidth: 1))
+            )
+
+            statusSection
+
+            if let err = model.errorMessage {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Theme.errText)
+                    Text(err)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Theme.errText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Theme.errBg)
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.errBorder, lineWidth: 1))
+                )
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 12) {
+                Button("取消退出") {
+                    model.cancelAndQuit()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.textMain)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Theme.cardBg)
+                        .overlay(Capsule(style: .continuous).stroke(Theme.border, lineWidth: 1))
+                )
+                .disabled(model.isWorking)
+
+                Spacer()
+
+                Button {
+                    Task { await model.performPrimaryAction() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if model.isWorking {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(model.isWorking ? "处理中..." : model.primaryButtonTitle)
+                            .font(.system(size: 13.5, weight: .bold))
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 9)
+                    .background(Capsule(style: .continuous).fill(Theme.espresso))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isWorking)
+            }
+        }
+        .padding(24)
+        .frame(width: 520)
+        .frame(minHeight: 330)
+        .background(Theme.pageBg)
+        .foregroundStyle(Theme.textMain)
+        .environment(\.colorScheme, .light)
+    }
+
+    @ViewBuilder
+    private var statusSection: some View {
+        switch model.destinationStatus {
+        case .installedValid:
+            VStack(alignment: .leading, spacing: 5) {
+                Text("这台 Mac 已安装河狸工坊")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Theme.rgb(0x24, 0x54, 0x3F))
+                Text("将打开已安装的河狸工坊，并退出当前副本。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textMain)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Theme.greenSoft)
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(Theme.green.opacity(0.3), lineWidth: 1))
+            )
+
+        case .notInstalled:
+            VStack(alignment: .leading, spacing: 5) {
+                Text("首次安装")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Theme.textMain)
+                Text("点一次「安装并打开」即可。已有文件会保留，桌面上的项目也不会移动。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textSub)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Theme.headBg)
+            )
+
+        case .conflict(let detail):
+            VStack(alignment: .leading, spacing: 5) {
+                Text("这里已有同名文件，已保留原件")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Theme.warnText)
+                Text(detail)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.warnText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Theme.warnBg)
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(Theme.warnBorder, lineWidth: 1))
+            )
+        }
+    }
+}
+
+@MainActor
+final class InstallGuideAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let model: InstallGuideModel
+    private var window: NSWindow?
+
+    init(gate: StartupGateDecision) {
+        self.model = InstallGuideModel(gate: gate)
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMinimalMenu()
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 360),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = AppBuildIdentity.appDisplayName
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.backgroundColor = NSColor(calibratedRed: 0.969, green: 0.953, blue: 0.918, alpha: 1.0)
+        win.contentView = NSHostingView(rootView: InstallGuideView(model: model))
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        self.window = win
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        NSApp.terminate(nil)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    private func setupMinimalMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "退出 \(AppBuildIdentity.appDisplayName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        NSApp.mainMenu = mainMenu
     }
 }
 
 // MARK: - Library-Mode Entry Point (swiftc -parse-as-library)
 
+#if !LEGION_UNIT_TEST_HARNESS
 @main
+#endif
 struct LegionMacMain {
-    @MainActor private static var retainedDelegate: AppDelegate?
+    @MainActor private static var retainedDelegate: NSObject?
 
+    @MainActor
     static func main() {
+        // Earliest entry gate BEFORE starting any background timer, instance check, floating rail, status item, or CoreIPC.
+        let gate = InstallLocationGate.evaluateStartup()
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
         app.appearance = NSAppearance(named: .aqua)
-        let delegate = AppDelegate()
-        retainedDelegate = delegate
-        app.delegate = delegate
-        withExtendedLifetime(delegate) { app.run() }
+        if gate.requiresGuide {
+            app.setActivationPolicy(.regular)
+            let guideDelegate = InstallGuideAppDelegate(gate: gate)
+            retainedDelegate = guideDelegate
+            app.delegate = guideDelegate
+            withExtendedLifetime(guideDelegate) { app.run() }
+        } else {
+            if Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != AppBuildIdentity.expectedBundleIdentifier {
+                fputs("应用标识不匹配，已停止。\n", stderr)
+                exit(2)
+            }
+            app.setActivationPolicy(.accessory)
+            let delegate = AppDelegate()
+            retainedDelegate = delegate
+            app.delegate = delegate
+            withExtendedLifetime(delegate) { app.run() }
+        }
+    }
+}
+
+// MARK: - Managed Lead Native Confirmation Queue & Local Unix Socket Channel
+
+import CryptoKit
+import Darwin
+
+@_silgen_name("pthread_fchdir_np")
+private func legionConfirmThreadFchdir(_ fd: Int32) -> Int32
+
+private enum LeadConfirmCrypto {
+    static func sha256Hex(_ text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func approvalProof(id: String, nonce: String, sha256: String) -> String {
+        sha256Hex("\(id):\(nonce):\(sha256):approve")
+    }
+
+    static func isLowerHex(_ s: String, minLen: Int, maxLen: Int) -> Bool {
+        let count = s.utf8.count
+        guard count >= minLen, count <= maxLen, s.unicodeScalars.count == count else { return false }
+        for b in s.utf8 {
+            let ok = (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
+            if !ok { return false }
+        }
+        return true
+    }
+}
+
+private struct LeadConfirmMeta: Sendable {
+    let shortOrder: String
+    let fullOrder: String
+    let isRework: Bool
+    let receiverChannel: String
+    let modelName: String
+    let routeLine: String
+    let channelAndFeeLine: String
+    let shortFeeAndChannel: String
+    let compactCharLabel: String
+    let fullCharLabel: String
+    let promptSnippet: String
+
+    static func parse(fullText: String, scalarCount: Int, fallbackID: String) -> LeadConfirmMeta {
+        let marker = "\n\n实际发送全文\n"
+        let headerPart: String
+        let bodyPart: String
+        let hasSplit: Bool
+        if let range = fullText.range(of: marker) {
+            headerPart = String(fullText[..<range.lowerBound])
+            bodyPart = String(fullText[range.upperBound...])
+            hasSplit = true
+        } else {
+            headerPart = fullText
+            bodyPart = fullText
+            hasSplit = false
+        }
+
+        let headerLines = headerPart
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        // 1. Order / ticket number
+        var extractedOrder = ""
+        let orderPatterns = [
+            #"(?:单号|工单编号|工单号|工单|票据编号|票据|编号)\s*[:：#]?\s*([A-Za-z0-9_.:#-]{4,64})"#
+        ]
+        for line in headerLines {
+            for pat in orderPatterns {
+                if let m = firstCapture(pattern: pat, in: line) {
+                    extractedOrder = m
+                    break
+                }
+            }
+            if !extractedOrder.isEmpty { break }
+        }
+        let shortOrder: String
+        let fullOrder: String
+        if extractedOrder.isEmpty {
+            let short = String(fallbackID.prefix(8))
+            shortOrder = "#\(short)"
+            fullOrder = "#\(short)"
+        } else {
+            let clean = extractedOrder.hasPrefix("#") ? String(extractedOrder.dropFirst()) : extractedOrder
+            if clean.count > 12 && LeadConfirmCrypto.isLowerHex(clean.lowercased(), minLen: 16, maxLen: 64) {
+                shortOrder = "#\(clean.prefix(8))"
+                fullOrder = "#\(clean.prefix(12))（\(clean)）"
+            } else {
+                let prefixed = extractedOrder.hasPrefix("#") ? extractedOrder : "#\(extractedOrder)"
+                shortOrder = prefixed
+                fullOrder = prefixed
+            }
+        }
+
+        // 2. Rework indicator
+        let isRework = headerLines.contains {
+            $0.hasPrefix("退回原执行者") || $0.hasPrefix("将发送原要求、上轮交回")
+        }
+
+        // 3. Receiver, channel & model
+        var routeLine = ""
+        var receiverChannel = ""
+        var modelName = ""
+        var endpointText = ""
+        var feeParts: [String] = []
+        var promptChars: Int?
+
+        for line in headerLines {
+            if routeLine.isEmpty && line.contains("→") {
+                routeLine = line
+                let parts = line.components(separatedBy: "→")
+                if let rhs = parts.last?.trimmingCharacters(in: .whitespaces), !rhs.isEmpty {
+                    receiverChannel = rhs
+                }
+            } else if modelName.isEmpty && line.hasPrefix("请求 ") {
+                let rest = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                let seg = rest.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? rest
+                modelName = seg
+            } else if endpointText.isEmpty && line.hasPrefix("连接 ") {
+                endpointText = line
+            }
+            if line.contains("费用") || line.contains("套餐") || line.contains("余额") || line.contains("计费") || line.contains("价格") || line.contains("消耗额度") {
+                feeParts.append(line)
+            }
+            if promptChars == nil {
+                if let numStr = firstCapture(pattern: #"任务正文\s*(\d+)\s*字"#, in: line),
+                   let n = Int(numStr) {
+                    promptChars = n
+                } else if let numStr = firstCapture(pattern: #"共\s*(\d+)\s*字"#, in: line),
+                          let n = Int(numStr) {
+                    promptChars = n
+                }
+            }
+        }
+
+        if receiverChannel.isEmpty {
+            receiverChannel = headerLines.first(where: { !$0.hasPrefix("单号") && !$0.hasPrefix("编号") }) ?? "受管派单"
+        }
+        if modelName.isEmpty {
+            modelName = isRework ? "原执行模型（返工）" : "见下方摘要"
+        }
+        if routeLine.isEmpty {
+            routeLine = "\(receiverChannel) · \(modelName)"
+        } else if !routeLine.contains(modelName) && modelName != "见下方摘要" {
+            routeLine = "\(routeLine)  ·  模型 \(modelName)"
+        }
+
+        let feeJoined = feeParts.isEmpty ? "请核对原摘要中的登录、套餐或计费说明" : feeParts.joined(separator: " ")
+        let channelAndFeeLine = endpointText.isEmpty ? feeJoined : "\(endpointText)  ·  \(feeJoined)"
+        let shortFee = feeParts.first ?? "请核对渠道与费用说明"
+        let shortFeeAndChannel = endpointText.isEmpty ? shortFee : "\(shortFee) · \(endpointText)"
+
+        // 4. Character counts
+        let compactCharLabel: String
+        let fullCharLabel: String
+        if let pChars = promptChars {
+            compactCharLabel = "正文 \(pChars) 字 · 全文 \(scalarCount) 字"
+            fullCharLabel = "任务正文 \(pChars) 字  ·  确认全文 \(scalarCount) 字"
+        } else if hasSplit {
+            let outCount = bodyPart.unicodeScalars.count
+            compactCharLabel = "发送 \(outCount) 字 · 全文 \(scalarCount) 字"
+            fullCharLabel = "实际发送 \(outCount) 字  ·  确认全文 \(scalarCount) 字"
+        } else {
+            compactCharLabel = "全文 \(scalarCount) 字"
+            fullCharLabel = "确认全文 \(scalarCount) 字"
+        }
+
+        // 5. Distinctive prompt snippet for parallel 3-row identification
+        let promptSource: String
+        if let pChars = promptChars, pChars > 0, bodyPart.unicodeScalars.count >= pChars {
+            promptSource = String(bodyPart.unicodeScalars.suffix(pChars))
+        } else {
+            promptSource = bodyPart
+        }
+        let nonEmptyPromptLines = promptSource
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let rawSnippet = nonEmptyPromptLines.first ?? "点击查看完整发送内容"
+        let snippet = rawSnippet.count > 46 ? String(rawSnippet.prefix(46)) + "…" : rawSnippet
+
+        return LeadConfirmMeta(
+            shortOrder: shortOrder,
+            fullOrder: fullOrder,
+            isRework: isRework,
+            receiverChannel: receiverChannel,
+            modelName: modelName,
+            routeLine: routeLine,
+            channelAndFeeLine: channelAndFeeLine,
+            shortFeeAndChannel: shortFeeAndChannel,
+            compactCharLabel: compactCharLabel,
+            fullCharLabel: fullCharLabel,
+            promptSnippet: snippet
+        )
+    }
+
+    private static func firstCapture(pattern: String, in text: String) -> String? {
+        guard let rx = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+        let ns = text as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        guard let match = rx.firstMatch(in: text, options: [], range: range),
+              match.numberOfRanges > 1 else { return nil }
+        let cap = match.range(at: 1)
+        guard cap.location != NSNotFound else { return nil }
+        return ns.substring(with: cap)
+    }
+}
+
+private struct LeadConfirmItem: Sendable {
+    let id: String
+    let nonce: String
+    let sha256: String
+    let scalarCount: Int
+    let fullText: String
+    let meta: LeadConfirmMeta
+}
+
+private enum LeadConfirmStyle {
+    static func color(_ r: Int, _ g: Int, _ b: Int, _ a: CGFloat = 1.0) -> NSColor {
+        NSColor(srgbRed: CGFloat(r) / 255.0, green: CGFloat(g) / 255.0, blue: CGFloat(b) / 255.0, alpha: a)
+    }
+
+    static let pageBg = color(0xF6, 0xF0, 0xE3)
+    static let barBg = color(0xFF, 0xFD, 0xF6)
+    static let cardBg = color(0xFF, 0xFD, 0xF7)
+    static let inputBg = color(0xFF, 0xFC, 0xF5)
+    static let headBg = color(0xF1, 0xEB, 0xDE)
+    static let border = color(0xCD, 0xBB, 0x9F)
+    static let line = color(0xE1, 0xD7, 0xC6)
+    static let textMain = color(0x30, 0x2A, 0x22)
+    static let textSub = color(0x67, 0x5E, 0x51)
+    static let accent = color(0x75, 0x43, 0x29)
+    static let accentHover = color(0x5E, 0x34, 0x1E)
+    static let pillBorder = color(0x49, 0x3A, 0x29)
+    static let rowSelectedBg = color(0xFF, 0xF3, 0xD1)
+    static let rowSelectedBorder = color(0xAC, 0x79, 0x33)
+    static let rowHoverBg = color(0xF8, 0xF0, 0xE0)
+    static let badgeGoldBg = color(0xFF, 0xE2, 0xA0)
+    static let badgeGoldBorder = color(0xB5, 0x8F, 0x48)
+    static let badgeGoldInk = color(0x38, 0x29, 0x16)
+    static let badgeNeutralBg = color(0xED, 0xE3, 0xCB)
+    static let warnBg = color(0xFB, 0xEF, 0xD9)
+    static let warnBorder = color(0xDF, 0xC0, 0x94)
+    static let warnText = color(0x96, 0x48, 0x1F)
+}
+
+private final class LeadConfirmButton: NSButton {
+    enum Kind {
+        case primary
+        case secondary
+    }
+
+    private let kind: Kind
+    private var isHovered = false
+    private var tracking: NSTrackingArea?
+
+    init(title: String, kind: Kind, identifier: String) {
+        self.kind = kind
+        super.init(frame: .zero)
+        self.title = title
+        self.isBordered = false
+        self.bezelStyle = .regularSquare
+        self.setButtonType(.momentaryPushIn)
+        self.translatesAutoresizingMaskIntoConstraints = false
+        self.setAccessibilityIdentifier(identifier)
+        self.setAccessibilityLabel(title)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override var intrinsicContentSize: NSSize {
+        let font = NSFont.systemFont(ofSize: 13.0, weight: kind == .primary ? .semibold : .medium)
+        let sz = (title as NSString).size(withAttributes: [.font: font])
+        return NSSize(width: ceil(sz.width) + 32, height: 34)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        let fill: NSColor
+        let fg: NSColor
+        switch kind {
+        case .primary:
+            if !isEnabled {
+                fill = LeadConfirmStyle.border
+            } else if isHighlighted || isHovered {
+                fill = LeadConfirmStyle.accentHover
+            } else {
+                fill = LeadConfirmStyle.accent
+            }
+            fg = .white
+            fill.setFill()
+            path.fill()
+        case .secondary:
+            fill = (isHighlighted || isHovered) ? LeadConfirmStyle.rowHoverBg : LeadConfirmStyle.cardBg
+            fg = LeadConfirmStyle.textMain
+            fill.setFill()
+            path.fill()
+            LeadConfirmStyle.pillBorder.withAlphaComponent(0.55).setStroke()
+            path.lineWidth = 1.0
+            path.stroke()
+        }
+
+        let font = NSFont.systemFont(ofSize: 13.0, weight: kind == .primary ? .semibold : .medium)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: fg,
+        ]
+        let ns = title as NSString
+        let sz = ns.size(withAttributes: attrs)
+        let textOrigin = NSPoint(
+            x: round((bounds.width - sz.width) * 0.5),
+            y: round((bounds.height - sz.height) * 0.5)
+        )
+        ns.draw(at: textOrigin, withAttributes: attrs)
+    }
+}
+
+private final class LeadConfirmQueueRowView: NSView {
+    let itemID: String
+    private let meta: LeadConfirmMeta
+    var isSelected: Bool {
+        didSet {
+            if oldValue != isSelected { needsDisplay = true }
+        }
+    }
+    var onSelect: ((String) -> Void)?
+    private var isHovered = false
+    private var tracking: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+
+    init(item: LeadConfirmItem, isSelected: Bool, onSelect: @escaping (String) -> Void) {
+        self.itemID = item.id
+        self.meta = item.meta
+        self.isSelected = isSelected
+        self.onSelect = onSelect
+        super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityIdentifier("confirm-row-\(item.id)")
+        setAccessibilityLabel("单号 \(meta.shortOrder)，\(meta.receiverChannel)，\(meta.modelName)，\(meta.compactCharLabel)")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func accessibilityPerformPress() -> Bool {
+        onSelect?(itemID)
+        return true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onSelect?(itemID)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let cardRect = bounds.insetBy(dx: 1, dy: 1)
+        let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 8, yRadius: 8)
+        let bg: NSColor = isSelected ? LeadConfirmStyle.rowSelectedBg : (isHovered ? LeadConfirmStyle.rowHoverBg : LeadConfirmStyle.cardBg)
+        bg.setFill()
+        cardPath.fill()
+
+        let stroke: NSColor = isSelected ? LeadConfirmStyle.rowSelectedBorder : LeadConfirmStyle.border
+        stroke.setStroke()
+        cardPath.lineWidth = isSelected ? 1.5 : 1.0
+        cardPath.stroke()
+
+        if isSelected {
+            let barRect = NSRect(x: 5, y: 10, width: 3.5, height: max(12, bounds.height - 20))
+            let barPath = NSBezierPath(roundedRect: barRect, xRadius: 1.75, yRadius: 1.75)
+            LeadConfirmStyle.accent.setFill()
+            barPath.fill()
+        }
+
+        var cursorX: CGFloat = 15
+        let topY: CGFloat = 8
+
+        // Order pill
+        cursorX = drawPill(
+            text: "单号 \(meta.shortOrder)",
+            x: cursorX,
+            y: topY,
+            bg: isSelected ? LeadConfirmStyle.badgeGoldBg : LeadConfirmStyle.badgeNeutralBg,
+            border: isSelected ? LeadConfirmStyle.badgeGoldBorder : LeadConfirmStyle.border,
+            fg: LeadConfirmStyle.badgeGoldInk
+        ) + 6
+
+        if meta.isRework {
+            cursorX = drawPill(
+                text: "返工",
+                x: cursorX,
+                y: topY,
+                bg: LeadConfirmStyle.warnBg,
+                border: LeadConfirmStyle.warnBorder,
+                fg: LeadConfirmStyle.warnText
+            ) + 6
+        }
+
+        // Right-hand char count & view indicator
+        let statusText = isSelected ? "● 查看中" : "点击查看"
+        let rightText = "\(meta.compactCharLabel)   \(statusText)" as NSString
+        let rightAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: isSelected ? .semibold : .medium),
+            .foregroundColor: isSelected ? LeadConfirmStyle.accent : LeadConfirmStyle.textSub,
+        ]
+        let rightSize = rightText.size(withAttributes: rightAttrs)
+        let rightX = max(cursorX + 40, bounds.width - rightSize.width - 12)
+        rightText.draw(at: NSPoint(x: rightX, y: topY + 2), withAttributes: rightAttrs)
+
+        // Receiver + Model title
+        let titleStyle = NSMutableParagraphStyle()
+        titleStyle.lineBreakMode = .byTruncatingMiddle
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+            .foregroundColor: LeadConfirmStyle.textMain,
+            .paragraphStyle: titleStyle,
+        ]
+        let titleMaxWidth = max(20, rightX - cursorX - 10)
+        let titleStr = "\(meta.receiverChannel) · \(meta.modelName)" as NSString
+        titleStr.draw(in: NSRect(x: cursorX, y: topY + 1, width: titleMaxWidth, height: 18), withAttributes: titleAttrs)
+
+        // Second line: fee/channel + prompt snippet
+        let subStyle = NSMutableParagraphStyle()
+        subStyle.lineBreakMode = .byTruncatingTail
+        let subAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+            .foregroundColor: LeadConfirmStyle.textSub,
+            .paragraphStyle: subStyle,
+        ]
+        let subStr = "\(meta.shortFeeAndChannel)  ｜  任务：\(meta.promptSnippet)" as NSString
+        subStr.draw(in: NSRect(x: 15, y: 31, width: max(40, bounds.width - 27), height: 17), withAttributes: subAttrs)
+    }
+
+    private func drawPill(text: String, x: CGFloat, y: CGFloat, bg: NSColor, border: NSColor, fg: NSColor) -> CGFloat {
+        let font = NSFont.monospacedSystemFont(ofSize: 11.0, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
+        let ns = text as NSString
+        let sz = ns.size(withAttributes: attrs)
+        let rect = NSRect(x: x, y: y, width: ceil(sz.width) + 12, height: 19)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
+        bg.setFill()
+        path.fill()
+        border.setStroke()
+        path.lineWidth = 0.8
+        path.stroke()
+        ns.draw(at: NSPoint(x: rect.minX + 6, y: rect.minY + round((rect.height - sz.height) * 0.5)), withAttributes: attrs)
+        return rect.maxX
+    }
+}
+
+private final class LeadConfirmQueueDocumentView: NSView {
+    static let rowHeight: CGFloat = 54
+    static let rowSpacing: CGFloat = 6
+    static let verticalPad: CGFloat = 4
+
+    private var rowViews: [LeadConfirmQueueRowView] = []
+
+    override var isFlipped: Bool { true }
+
+    static func preferredScrollHeight(for count: Int) -> CGFloat {
+        let visibleCount = max(1, min(count, 3))
+        let exact = verticalPad * 2
+            + CGFloat(visibleCount) * rowHeight
+            + CGFloat(max(0, visibleCount - 1)) * rowSpacing
+        return count > 3 ? exact + 18 : exact
+    }
+
+    func update(items: [LeadConfirmItem], selectedID: String?, viewportWidth: CGFloat, viewportHeight: CGFloat, onSelect: @escaping (String) -> Void) {
+        rowViews.forEach { $0.removeFromSuperview() }
+        rowViews = items.map { item in
+            let v = LeadConfirmQueueRowView(item: item, isSelected: item.id == selectedID, onSelect: onSelect)
+            addSubview(v)
+            return v
+        }
+        relayout(viewportWidth: viewportWidth, viewportHeight: viewportHeight)
+    }
+
+    func updateSelection(selectedID: String?) {
+        for row in rowViews {
+            row.isSelected = (row.itemID == selectedID)
+        }
+    }
+
+    func relayout(viewportWidth: CGFloat, viewportHeight: CGFloat) {
+        let count = rowViews.count
+        let contentHeight = Self.verticalPad * 2
+            + CGFloat(count) * Self.rowHeight
+            + CGFloat(max(0, count - 1)) * Self.rowSpacing
+        let w = max(200, viewportWidth)
+        let h = max(viewportHeight, contentHeight)
+        frame = NSRect(x: 0, y: 0, width: w, height: h)
+        var y = Self.verticalPad
+        for row in rowViews {
+            row.frame = NSRect(x: 2, y: y, width: max(120, w - 4), height: Self.rowHeight)
+            y += Self.rowHeight + Self.rowSpacing
+        }
+    }
+}
+
+private final class LeadConfirmCardBoxView: NSView {
+    private let bgColor: NSColor
+    private let borderColor: NSColor
+    private let cornerRadius: CGFloat
+
+    init(bg: NSColor, border: NSColor, radius: CGFloat = 9) {
+        self.bgColor = bg
+        self.borderColor = border
+        self.cornerRadius = radius
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
+        bgColor.setFill()
+        path.fill()
+        borderColor.setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+    }
+}
+
+private final class LeadConfirmPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class LeadConfirmSocketServer: @unchecked Sendable {
+    private static let maxRequestBytes = 1_048_576
+    private static let maxConnections = 32
+    private static let headerReadTimeout: TimeInterval = 5.0
+    private static let decisionTimeout: TimeInterval = 300.0
+    private static let socketFileName = "ui.sock"
+
+    private final class ClientConn {
+        let fd: Int32
+        var readSource: DispatchSourceRead?
+        var headerTimer: DispatchWorkItem?
+        var decisionTimer: DispatchWorkItem?
+        var buffer = Data()
+        var requestID: String?
+        var isWaitingDecision = false
+        var isClosed = false
+
+        init(fd: Int32) {
+            self.fd = fd
+        }
+    }
+
+    private let ioQueue = DispatchQueue(label: "org.legionopen.confirm.socket", qos: .userInitiated)
+    private var listenFD: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
+    private var confirmDirPath: String = ""
+    private var boundSocketInode: ino_t = 0
+    private var pendingReads: [Int32: ClientConn] = [:]
+    private var activeRequests: [String: (conn: ClientConn, item: LeadConfirmItem)] = [:]
+    private var isStopped = false
+
+    var onEnqueue: (@Sendable (LeadConfirmItem) -> Void)?
+    var onWithdraw: (@Sendable (String) -> Void)?
+
+    static func resolveHomePath() -> String {
+        if let raw = ProcessInfo.processInfo.environment["LEGION_HOME"], !raw.isEmpty {
+            return (raw as NSString).expandingTildeInPath
+        }
+        return AppBuildIdentity.effectiveDataHomeURL().path
+    }
+
+    func start() {
+        ioQueue.async { [weak self] in
+            self?.startOnIOQueue()
+        }
+    }
+
+    func resolve(id: String, approved: Bool, item: LeadConfirmItem) {
+        ioQueue.async { [weak self] in
+            self?.resolveOnIOQueue(id: id, approved: approved, fallbackItem: item)
+        }
+    }
+
+    func rejectMany(ids: [String]) {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            for id in ids {
+                if let entry = self.activeRequests[id] {
+                    self.resolveOnIOQueue(id: id, approved: false, fallbackItem: entry.item)
+                }
+            }
+        }
+    }
+
+    func shutdownSync() {
+        ioQueue.sync {
+            isStopped = true
+            let allIDs = Array(activeRequests.keys)
+            for id in allIDs {
+                if let entry = activeRequests[id] {
+                    resolveOnIOQueue(id: id, approved: false, fallbackItem: entry.item)
+                }
+            }
+            for (_, conn) in pendingReads {
+                teardownConn(conn)
+            }
+            pendingReads.removeAll()
+            if let src = acceptSource {
+                acceptSource = nil
+                src.cancel()
+            } else if listenFD >= 0 {
+                Darwin.close(listenFD)
+                listenFD = -1
+            }
+            cleanupBoundSocketNode()
+        }
+    }
+
+    private func startOnIOQueue() {
+        guard !isStopped, listenFD < 0 else { return }
+        let homePath = Self.resolveHomePath()
+        guard homePath.hasPrefix("/") else { return }
+
+        let euid = geteuid()
+        var stHome = stat()
+        if Darwin.lstat(homePath, &stHome) != 0 {
+            guard errno == ENOENT else { return }
+            try? FileManager.default.createDirectory(
+                atPath: homePath,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+
+        let dirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW
+        let homeFD = Darwin.open(homePath, dirFlags)
+        guard homeFD >= 0 else { return }
+
+        var homeStat = stat()
+        guard Darwin.fstat(homeFD, &homeStat) == 0,
+              homeStat.st_uid == euid,
+              (homeStat.st_mode & 0o022) == 0 else {
+            Darwin.close(homeFD)
+            return
+        }
+
+        _ = Darwin.mkdirat(homeFD, "confirm", 0o700)
+        let confFD = Darwin.openat(homeFD, "confirm", dirFlags)
+        Darwin.close(homeFD)
+        guard confFD >= 0 else { return }
+        defer {
+            _ = legionConfirmThreadFchdir(-1)
+            Darwin.close(confFD)
+        }
+
+        _ = Darwin.fchmod(confFD, 0o700)
+        var confStat = stat()
+        guard Darwin.fstat(confFD, &confStat) == 0,
+              confStat.st_uid == euid,
+              (confStat.st_mode & 0o077) == 0 else {
+            return
+        }
+
+        guard legionConfirmThreadFchdir(confFD) == 0 else { return }
+
+        var sockStat = stat()
+        if Darwin.lstat(Self.socketFileName, &sockStat) == 0 {
+            guard (sockStat.st_mode & S_IFMT) == S_IFSOCK, sockStat.st_uid == euid else {
+                return
+            }
+            if Self.isSocketActivelyListening(name: Self.socketFileName) {
+                return
+            }
+            guard Darwin.unlink(Self.socketFileName) == 0 else { return }
+        } else if errno != ENOENT {
+            return
+        }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
+        let fl = Darwin.fcntl(fd, F_GETFL, 0)
+        if fl >= 0 { _ = Darwin.fcntl(fd, F_SETFL, fl | O_NONBLOCK) }
+
+        guard var addr = Self.makeUnixAddr(Self.socketFileName) else {
+            Darwin.close(fd)
+            return
+        }
+        _ = Darwin.fchmod(fd, 0o600)
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bindRC == 0 else {
+            Darwin.close(fd)
+            return
+        }
+        _ = Darwin.chmod(Self.socketFileName, 0o600)
+
+        var boundStat = stat()
+        guard Darwin.lstat(Self.socketFileName, &boundStat) == 0,
+              (boundStat.st_mode & S_IFMT) == S_IFSOCK,
+              boundStat.st_uid == euid else {
+            _ = Darwin.unlink(Self.socketFileName)
+            Darwin.close(fd)
+            return
+        }
+
+        guard Darwin.listen(fd, 32) == 0 else {
+            _ = Darwin.unlink(Self.socketFileName)
+            Darwin.close(fd)
+            return
+        }
+
+        self.confirmDirPath = (homePath as NSString).appendingPathComponent("confirm")
+        self.boundSocketInode = boundStat.st_ino
+        self.listenFD = fd
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
+        source.setEventHandler { [weak self] in
+            self?.acceptLoop()
+        }
+        source.setCancelHandler { [weak self] in
+            Darwin.close(fd)
+            if self?.listenFD == fd {
+                self?.listenFD = -1
+            }
+        }
+        self.acceptSource = source
+        source.resume()
+    }
+
+    private func cleanupBoundSocketNode() {
+        guard !confirmDirPath.isEmpty, boundSocketInode != 0 else { return }
+        let dirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW
+        let confFD = Darwin.open(confirmDirPath, dirFlags)
+        guard confFD >= 0 else { return }
+        defer {
+            _ = legionConfirmThreadFchdir(-1)
+            Darwin.close(confFD)
+        }
+        guard legionConfirmThreadFchdir(confFD) == 0 else { return }
+        var st = stat()
+        if Darwin.lstat(Self.socketFileName, &st) == 0,
+           (st.st_mode & S_IFMT) == S_IFSOCK,
+           st.st_ino == boundSocketInode {
+            _ = Darwin.unlink(Self.socketFileName)
+        }
+        boundSocketInode = 0
+    }
+
+    private static func isSocketActivelyListening(name: String) -> Bool {
+        let probe = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard probe >= 0 else { return false }
+        defer { Darwin.close(probe) }
+        _ = Darwin.fcntl(probe, F_SETFD, FD_CLOEXEC)
+        guard var addr = makeUnixAddr(name) else { return false }
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(probe, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        return rc == 0
+    }
+
+    private static func makeUnixAddr(_ name: String) -> sockaddr_un? {
+        let utf8 = Array(name.utf8CString)
+        var addr = sockaddr_un()
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard utf8.count <= maxLen else { return nil }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            for (idx, ch) in utf8.enumerated() {
+                buf[idx] = UInt8(bitPattern: ch)
+            }
+        }
+        return addr
+    }
+
+    private func acceptLoop() {
+        guard !isStopped, listenFD >= 0 else { return }
+        while true {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            configureAcceptedClient(fd: clientFD)
+        }
+    }
+
+    private func configureAcceptedClient(fd: Int32) {
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var one: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        let fl = Darwin.fcntl(fd, F_GETFL, 0)
+        if fl >= 0 { _ = Darwin.fcntl(fd, F_SETFL, fl | O_NONBLOCK) }
+
+        if isStopped || (pendingReads.count + activeRequests.count) >= Self.maxConnections {
+            Darwin.close(fd)
+            return
+        }
+
+        var peerUID: uid_t = 0
+        var peerGID: gid_t = 0
+        guard Darwin.getpeereid(fd, &peerUID, &peerGID) == 0, peerUID == geteuid() else {
+            Darwin.close(fd)
+            return
+        }
+
+        let conn = ClientConn(fd: fd)
+        pendingReads[fd] = conn
+
+        let headerTimeout = DispatchWorkItem { [weak self, weak conn] in
+            guard let self, let conn, !conn.isWaitingDecision else { return }
+            self.pendingReads.removeValue(forKey: conn.fd)
+            self.teardownConn(conn)
+        }
+        conn.headerTimer = headerTimeout
+        ioQueue.asyncAfter(deadline: .now() + Self.headerReadTimeout, execute: headerTimeout)
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
+        source.setEventHandler { [weak self, weak conn] in
+            guard let self, let conn else { return }
+            self.handleReadable(conn)
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+        conn.readSource = source
+        source.resume()
+    }
+
+    private func handleReadable(_ conn: ClientConn) {
+        guard !conn.isClosed else { return }
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = Darwin.read(conn.fd, &chunk, chunk.count)
+            if n > 0 {
+                if conn.isWaitingDecision {
+                    // Client sent unexpected extra bytes while awaiting decision -> protocol violation
+                    withdrawDisconnectedClient(conn)
+                    return
+                }
+                conn.buffer.append(chunk, count: n)
+                if conn.buffer.count > Self.maxRequestBytes {
+                    pendingReads.removeValue(forKey: conn.fd)
+                    teardownConn(conn)
+                    return
+                }
+                if let nlIndex = conn.buffer.firstIndex(of: 0x0A) {
+                    let afterNL = conn.buffer.index(after: nlIndex)
+                    if afterNL < conn.buffer.endIndex {
+                        // Trailing bytes after single JSON request line are disallowed
+                        pendingReads.removeValue(forKey: conn.fd)
+                        teardownConn(conn)
+                        return
+                    }
+                    let lineData = conn.buffer.subdata(in: conn.buffer.startIndex..<nlIndex)
+                    conn.buffer.removeAll(keepingCapacity: false)
+                    processRequestLine(lineData, conn: conn)
+                    return
+                }
+            } else if n == 0 {
+                // Client disconnected (EOF)
+                if conn.isWaitingDecision {
+                    withdrawDisconnectedClient(conn)
+                } else {
+                    pendingReads.removeValue(forKey: conn.fd)
+                    teardownConn(conn)
+                }
+                return
+            } else {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { break }
+                if conn.isWaitingDecision {
+                    withdrawDisconnectedClient(conn)
+                } else {
+                    pendingReads.removeValue(forKey: conn.fd)
+                    teardownConn(conn)
+                }
+                return
+            }
+        }
+    }
+
+    private func processRequestLine(_ lineData: Data, conn: ClientConn) {
+        conn.headerTimer?.cancel()
+        conn.headerTimer = nil
+        pendingReads.removeValue(forKey: conn.fd)
+
+        guard !isStopped,
+              let obj = (try? JSONSerialization.jsonObject(with: lineData, options: [])) as? [String: Any],
+              (obj["v"] as? Int) == 1,
+              (obj["op"] as? String) == "confirm",
+              let reqID = obj["id"] as? String,
+              LeadConfirmCrypto.isLowerHex(reqID, minLen: 32, maxLen: 32),
+              activeRequests[reqID] == nil,
+              let nonce = obj["nonce"] as? String,
+              LeadConfirmCrypto.isLowerHex(nonce, minLen: 16, maxLen: 128),
+              let sha256 = obj["sha256"] as? String,
+              LeadConfirmCrypto.isLowerHex(sha256, minLen: 64, maxLen: 64),
+              let expectedLen = obj["length"] as? Int,
+              expectedLen > 0,
+              let summary = obj["summary"] as? String,
+              !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            teardownConn(conn)
+            return
+        }
+
+        let scalarCount = summary.unicodeScalars.count
+        guard scalarCount == expectedLen,
+              LeadConfirmCrypto.sha256Hex(summary) == sha256 else {
+            sendReply(fd: conn.fd, id: reqID, sha256: sha256, length: scalarCount, nonce: nonce, approved: false)
+            teardownConn(conn)
+            return
+        }
+
+        let meta = LeadConfirmMeta.parse(fullText: summary, scalarCount: scalarCount, fallbackID: reqID)
+        let item = LeadConfirmItem(
+            id: reqID,
+            nonce: nonce,
+            sha256: sha256,
+            scalarCount: scalarCount,
+            fullText: summary,
+            meta: meta
+        )
+
+        conn.requestID = reqID
+        conn.isWaitingDecision = true
+        activeRequests[reqID] = (conn, item)
+
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            guard let self, let entry = self.activeRequests[reqID] else { return }
+            self.resolveOnIOQueue(id: reqID, approved: false, fallbackItem: entry.item)
+            self.onWithdraw?(reqID)
+        }
+        conn.decisionTimer = timeoutItem
+        ioQueue.asyncAfter(deadline: .now() + Self.decisionTimeout, execute: timeoutItem)
+
+        onEnqueue?(item)
+    }
+
+    private func withdrawDisconnectedClient(_ conn: ClientConn) {
+        if let reqID = conn.requestID {
+            activeRequests.removeValue(forKey: reqID)
+            onWithdraw?(reqID)
+        }
+        teardownConn(conn)
+    }
+
+    private func resolveOnIOQueue(id: String, approved: Bool, fallbackItem: LeadConfirmItem) {
+        guard let entry = activeRequests.removeValue(forKey: id) else { return }
+        let conn = entry.conn
+        let item = entry.item
+        guard item.id == fallbackItem.id && item.sha256 == fallbackItem.sha256 else {
+            sendReply(fd: conn.fd, id: item.id, sha256: item.sha256, length: item.scalarCount, nonce: item.nonce, approved: false)
+            teardownConn(conn)
+            return
+        }
+        sendReply(fd: conn.fd, id: item.id, sha256: item.sha256, length: item.scalarCount, nonce: item.nonce, approved: approved)
+        teardownConn(conn)
+    }
+
+    private func sendReply(fd: Int32, id: String, sha256: String, length: Int, nonce: String, approved: Bool) {
+        var payload: [String: Any] = [
+            "v": 1,
+            "id": id,
+            "sha256": sha256,
+            "length": length,
+            "approved": approved,
+        ]
+        if approved {
+            payload["proof"] = LeadConfirmCrypto.approvalProof(id: id, nonce: nonce, sha256: sha256)
+        }
+        guard var data = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return }
+        data.append(0x0A)
+        _ = Self.writeAll(fd: fd, data: data)
+        _ = Darwin.shutdown(fd, SHUT_WR)
+    }
+
+    private func teardownConn(_ conn: ClientConn) {
+        guard !conn.isClosed else { return }
+        conn.isClosed = true
+        conn.headerTimer?.cancel()
+        conn.headerTimer = nil
+        conn.decisionTimer?.cancel()
+        conn.decisionTimer = nil
+        if let src = conn.readSource {
+            conn.readSource = nil
+            src.cancel()
+        } else {
+            Darwin.close(conn.fd)
+        }
+    }
+
+    private static func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return true }
+            var offset = 0
+            let total = rawBuf.count
+            while offset < total {
+                let written = Darwin.write(fd, base.advanced(by: offset), total - offset)
+                if written > 0 {
+                    offset += written
+                    continue
+                }
+                if written < 0 && errno == EINTR {
+                    continue
+                }
+                if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    if Darwin.poll(&pfd, 1, 1000) > 0 {
+                        continue
+                    }
+                }
+                return false
+            }
+            return true
+        }
+    }
+}
+
+@MainActor
+final class LeadConfirmCenter: NSObject, NSWindowDelegate {
+    static let shared = LeadConfirmCenter()
+
+    private let server = LeadConfirmSocketServer()
+    private var hasStarted = false
+    private var hasPositionedOnce = false
+    private var termObserver: NSObjectProtocol?
+
+    private var items: [LeadConfirmItem] = []
+    private var selectedID: String?
+    private var displayedTextID: String?
+
+    private var panel: LeadConfirmPanel?
+    private var queueBadgeLabel: NSTextField?
+    private var queueBadgeBox: LeadConfirmCardBoxView?
+    private var queueScrollView: NSScrollView?
+    private var queueDocView: LeadConfirmQueueDocumentView?
+    private var queueHeightConstraint: NSLayoutConstraint?
+
+    private var metaLine1Label: NSTextField?
+    private var metaLine2Label: NSTextField?
+    private var metaLine3Label: NSTextField?
+
+    private var fullTextScrollView: NSScrollView?
+    private var fullTextView: NSTextView?
+
+    private var footerHintLabel: NSTextField?
+    private var cancelButton: LeadConfirmButton?
+    private var approveButton: LeadConfirmButton?
+
+    private override init() {
+        super.init()
+    }
+
+    func start() {
+        guard !hasStarted else { return }
+        hasStarted = true
+
+        server.onEnqueue = { item in
+            DispatchQueue.main.async {
+                LeadConfirmCenter.shared.enqueue(item)
+            }
+        }
+        server.onWithdraw = { reqID in
+            DispatchQueue.main.async {
+                LeadConfirmCenter.shared.withdraw(id: reqID)
+            }
+        }
+        termObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                LeadConfirmCenter.shared.stop()
+            }
+        }
+        server.start()
+    }
+
+    func stop() {
+        if let termObserver {
+            NotificationCenter.default.removeObserver(termObserver)
+            self.termObserver = nil
+        }
+        items.removeAll()
+        selectedID = nil
+        displayedTextID = nil
+        fullTextView?.string = ""
+        panel?.orderOut(nil)
+        server.shutdownSync()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        rejectAllDueToWindowClose()
+        return false
+    }
+
+    private func enqueue(_ item: LeadConfirmItem) {
+        guard !NSScreen.screens.isEmpty else {
+            server.resolve(id: item.id, approved: false, item: item)
+            return
+        }
+        guard !items.contains(where: { $0.id == item.id }) else {
+            server.resolve(id: item.id, approved: false, item: item)
+            return
+        }
+
+        let wasEmpty = items.isEmpty
+        items.append(item)
+        if selectedID == nil || !items.contains(where: { $0.id == selectedID }) {
+            selectedID = item.id
+        }
+
+        ensurePanelBuilt()
+        guard let panel else {
+            items.removeAll { $0.id == item.id }
+            server.resolve(id: item.id, approved: false, item: item)
+            return
+        }
+
+        if wasEmpty || !panel.isVisible {
+            positionPanelIfNeeded(panel)
+            // Show non-intrusively without activating NSApp or stealing keyboard focus
+            panel.orderFrontRegardless()
+        }
+
+        refreshUI()
+
+        if !panel.isVisible {
+            rejectAllDueToDisplayFault()
+            return
+        }
+        if selectedID == item.id && !verifyCurrentDisplayMatches(item: item) {
+            removeAndResolve(id: item.id, approved: false)
+        }
+    }
+
+    private func withdraw(id: String) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        let wasSelected = (selectedID == id)
+        items.remove(at: idx)
+        if items.isEmpty {
+            selectedID = nil
+            displayedTextID = nil
+            fullTextView?.string = ""
+            panel?.orderOut(nil)
+            return
+        }
+        if wasSelected {
+            let nextIdx = min(idx, items.count - 1)
+            selectedID = items[nextIdx].id
+        }
+        refreshUI()
+    }
+
+    private func selectRow(id: String) {
+        guard items.contains(where: { $0.id == id }) else { return }
+        guard selectedID != id else { return }
+        selectedID = id
+        refreshUI()
+        if let current = items.first(where: { $0.id == id }),
+           !verifyCurrentDisplayMatches(item: current) {
+            removeAndResolve(id: id, approved: false)
+        }
+    }
+
+    @objc private func handleCancelClicked(_ sender: Any?) {
+        guard let targetID = selectedID else { return }
+        removeAndResolve(id: targetID, approved: false)
+    }
+
+    @objc private func handleApproveClicked(_ sender: Any?) {
+        if (NSApp.currentEvent?.clickCount ?? 1) > 1 {
+            return
+        }
+        guard let targetID = selectedID,
+              let item = items.first(where: { $0.id == targetID }) else {
+            return
+        }
+        let displayOK = verifyCurrentDisplayMatches(item: item)
+        removeAndResolve(id: targetID, approved: displayOK)
+    }
+
+    private func removeAndResolve(id: String, approved: Bool) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        let item = items.remove(at: idx)
+        server.resolve(id: item.id, approved: approved, item: item)
+
+        if items.isEmpty {
+            selectedID = nil
+            displayedTextID = nil
+            fullTextView?.string = ""
+            panel?.orderOut(nil)
+            return
+        }
+        let nextIdx = min(idx, items.count - 1)
+        selectedID = items[nextIdx].id
+        refreshUI()
+        if let nextItem = items.first(where: { $0.id == selectedID }),
+           !verifyCurrentDisplayMatches(item: nextItem) {
+            removeAndResolve(id: nextItem.id, approved: false)
+        }
+    }
+
+    private func rejectAllDueToWindowClose() {
+        let pendingIDs = items.map(\.id)
+        items.removeAll()
+        selectedID = nil
+        displayedTextID = nil
+        fullTextView?.string = ""
+        panel?.orderOut(nil)
+        if !pendingIDs.isEmpty {
+            server.rejectMany(ids: pendingIDs)
+        }
+    }
+
+    private func rejectAllDueToDisplayFault() {
+        rejectAllDueToWindowClose()
+    }
+
+    private func verifyCurrentDisplayMatches(item: LeadConfirmItem) -> Bool {
+        guard let panel,
+              panel.isVisible,
+              !NSScreen.screens.isEmpty,
+              let tv = fullTextView,
+              let scroll = fullTextScrollView,
+              tv.window === panel,
+              !tv.isHiddenOrHasHiddenAncestor else {
+            return false
+        }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        guard scroll.frame.width > 80, scroll.frame.height > 40 else {
+            return false
+        }
+        let rendered = tv.string
+        return rendered == item.fullText && LeadConfirmCrypto.sha256Hex(rendered) == item.sha256
+    }
+
+    private func positionPanelIfNeeded(_ panel: LeadConfirmPanel) {
+        let vis = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        if !hasPositionedOnce {
+            hasPositionedOnce = true
+            let w = min(668, max(580, vis.width - 120))
+            let h = min(648, max(500, vis.height - 72))
+            let x = max(vis.minX + 16, vis.maxX - w - 88)
+            let y = max(vis.minY + 16, vis.maxY - h - 32)
+            panel.setFrame(NSRect(x: round(x), y: round(y), width: round(w), height: round(h)), display: false)
+            return
+        }
+        var f = panel.frame
+        if !vis.intersects(f) {
+            f.origin.x = min(max(f.origin.x, vis.minX + 16), vis.maxX - f.width - 16)
+            f.origin.y = min(max(f.origin.y, vis.minY + 16), vis.maxY - f.height - 16)
+            panel.setFrame(f, display: false)
+        }
+    }
+
+    private func refreshUI() {
+        guard let panel,
+              let queueBadgeLabel,
+              let queueScrollView,
+              let queueDocView,
+              let queueHeightConstraint,
+              let metaLine1Label,
+              let metaLine2Label,
+              let metaLine3Label,
+              let fullTextView,
+              let footerHintLabel,
+              let approveButton,
+              let cancelButton else { return }
+
+        queueBadgeLabel.stringValue = "待确认 \(items.count) 单 · 逐单确认"
+
+        let targetQueueHeight = LeadConfirmQueueDocumentView.preferredScrollHeight(for: items.count)
+        if queueHeightConstraint.constant != targetQueueHeight {
+            queueHeightConstraint.constant = targetQueueHeight
+        }
+        panel.contentView?.layoutSubtreeIfNeeded()
+
+        let viewportW = max(360, queueScrollView.contentSize.width)
+        let viewportH = max(54, queueScrollView.contentSize.height)
+        queueDocView.update(
+            items: items,
+            selectedID: selectedID,
+            viewportWidth: viewportW,
+            viewportHeight: viewportH
+        ) { [weak self] pickedID in
+            self?.selectRow(id: pickedID)
+        }
+
+        guard let selectedID,
+              let current = items.first(where: { $0.id == selectedID }) else {
+            metaLine1Label.stringValue = ""
+            metaLine2Label.stringValue = ""
+            metaLine3Label.stringValue = ""
+            fullTextView.string = ""
+            displayedTextID = nil
+            footerHintLabel.stringValue = ""
+            approveButton.isEnabled = false
+            cancelButton.isEnabled = false
+            return
+        }
+
+        let reworkTag = current.meta.isRework ? "　｜　类型：返工单（单独确认）" : ""
+        metaLine1Label.stringValue = "单号：\(current.meta.fullOrder)　｜　字数：\(current.meta.fullCharLabel)\(reworkTag)"
+        metaLine2Label.stringValue = "接收与模型：\(current.meta.routeLine)"
+        metaLine3Label.stringValue = "渠道与费用：\(current.meta.channelAndFeeLine)"
+
+        if displayedTextID != current.id || fullTextView.string != current.fullText {
+            displayedTextID = current.id
+            fullTextView.string = current.fullText
+            fullTextView.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
+            fullTextView.textColor = LeadConfirmStyle.textMain
+            fullTextView.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        }
+
+        footerHintLabel.stringValue = "当前操作仅针对 单号 \(current.meta.shortOrder)"
+        approveButton.isEnabled = true
+        cancelButton.isEnabled = true
+    }
+
+    private func makeLabel(font: NSFont, color: NSColor, wraps: Bool = false) -> NSTextField {
+        let tf = wraps ? NSTextField(wrappingLabelWithString: "") : NSTextField(labelWithString: "")
+        tf.translatesAutoresizingMaskIntoConstraints = false
+        tf.font = font
+        tf.textColor = color
+        tf.drawsBackground = false
+        tf.isBezeled = false
+        tf.isEditable = false
+        tf.isSelectable = false
+        if !wraps {
+            tf.lineBreakMode = .byTruncatingTail
+            tf.maximumNumberOfLines = 1
+        } else {
+            tf.maximumNumberOfLines = 2
+        }
+        return tf
+    }
+
+    private func ensurePanelBuilt() {
+        guard panel == nil else { return }
+
+        let win = LeadConfirmPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 668, height: 648),
+            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "河狸工坊 · 确认派单"
+        win.appearance = NSAppearance(named: .aqua)
+        win.isFloatingPanel = true
+        win.level = .floating
+        win.becomesKeyOnlyIfNeeded = true
+        win.hidesOnDeactivate = false
+        win.isReleasedWhenClosed = false
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        win.minSize = NSSize(width: 580, height: 500)
+        win.backgroundColor = LeadConfirmStyle.pageBg
+        win.delegate = self
+
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 668, height: 648))
+        root.wantsLayer = true
+        root.layer?.backgroundColor = LeadConfirmStyle.pageBg.cgColor
+
+        // 1. Top Header Bar
+        let topBar = LeadConfirmCardBoxView(bg: LeadConfirmStyle.barBg, border: LeadConfirmStyle.line, radius: 0)
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = LegionIcon.image(size: 24)
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+
+        let titleLabel = makeLabel(
+            font: .systemFont(ofSize: 15.5, weight: .bold),
+            color: LeadConfirmStyle.textMain
+        )
+        titleLabel.stringValue = "河狸工坊 · 主导派单确认"
+
+        let subLabel = makeLabel(
+            font: .systemFont(ofSize: 11.5, weight: .regular),
+            color: LeadConfirmStyle.textSub
+        )
+        subLabel.stringValue = "每次只发送选中的一单。关闭窗口会取消所有待确认任务。"
+
+        let badgeBox = LeadConfirmCardBoxView(
+            bg: LeadConfirmStyle.badgeGoldBg,
+            border: LeadConfirmStyle.badgeGoldBorder,
+            radius: 7
+        )
+        let badgeLabel = makeLabel(
+            font: .systemFont(ofSize: 12.0, weight: .semibold),
+            color: LeadConfirmStyle.badgeGoldInk
+        )
+        badgeLabel.stringValue = "待确认 1 单 · 逐单确认"
+        badgeBox.addSubview(badgeLabel)
+
+        topBar.addSubview(iconView)
+        topBar.addSubview(titleLabel)
+        topBar.addSubview(subLabel)
+        topBar.addSubview(badgeBox)
+
+        // 2. Queue Section (3 parallel rows visible simultaneously)
+        let queueCaption = makeLabel(
+            font: .systemFont(ofSize: 12.0, weight: .semibold),
+            color: LeadConfirmStyle.textSub
+        )
+        queueCaption.stringValue = "选择一单查看全文"
+
+        let qScroll = NSScrollView()
+        qScroll.translatesAutoresizingMaskIntoConstraints = false
+        qScroll.hasVerticalScroller = true
+        qScroll.hasHorizontalScroller = false
+        qScroll.autohidesScrollers = true
+        qScroll.borderType = .noBorder
+        qScroll.drawsBackground = false
+
+        let qDoc = LeadConfirmQueueDocumentView(frame: NSRect(x: 0, y: 0, width: 636, height: 62))
+        qScroll.documentView = qDoc
+        qScroll.contentView.postsBoundsChangedNotifications = true
+        qScroll.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification,
+            object: qScroll,
+            queue: .main
+        ) { [weak qScroll, weak qDoc] _ in
+            MainActor.assumeIsolated {
+                guard let qScroll, let qDoc else { return }
+                qDoc.relayout(viewportWidth: qScroll.contentSize.width, viewportHeight: qScroll.contentSize.height)
+            }
+        }
+
+        let qHeight = qScroll.heightAnchor.constraint(equalToConstant: 62)
+
+        // 3. Selected Order Metadata Box
+        let metaBox = LeadConfirmCardBoxView(
+            bg: LeadConfirmStyle.cardBg,
+            border: LeadConfirmStyle.border,
+            radius: 9
+        )
+        let m1 = makeLabel(font: .systemFont(ofSize: 12.5, weight: .semibold), color: LeadConfirmStyle.textMain)
+        let m2 = makeLabel(font: .systemFont(ofSize: 12.0, weight: .medium), color: LeadConfirmStyle.textMain)
+        let m3 = makeLabel(font: .systemFont(ofSize: 12.0, weight: .medium), color: LeadConfirmStyle.warnText, wraps: true)
+        m1.isSelectable = true
+        m2.isSelectable = true
+        m3.isSelectable = true
+        metaBox.addSubview(m1)
+        metaBox.addSubview(m2)
+        metaBox.addSubview(m3)
+
+        // 4. Scrollable Full Outbound Text Box
+        let fullCaption = makeLabel(
+            font: .systemFont(ofSize: 12.0, weight: .semibold),
+            color: LeadConfirmStyle.textSub
+        )
+        fullCaption.stringValue = "当前单完整摘要与实际发送全文（上下滚动核对全部内容）"
+
+        let textFrameBox = LeadConfirmCardBoxView(
+            bg: LeadConfirmStyle.inputBg,
+            border: LeadConfirmStyle.border,
+            radius: 9
+        )
+        let tScroll = NSScrollView()
+        tScroll.translatesAutoresizingMaskIntoConstraints = false
+        tScroll.hasVerticalScroller = true
+        tScroll.hasHorizontalScroller = false
+        tScroll.autohidesScrollers = false
+        tScroll.borderType = .noBorder
+        tScroll.drawsBackground = true
+        tScroll.backgroundColor = LeadConfirmStyle.inputBg
+
+        let initSize = NSSize(width: 610, height: 260)
+        let storage = NSTextStorage()
+        let layoutMgr = NSLayoutManager()
+        storage.addLayoutManager(layoutMgr)
+        let container = NSTextContainer(containerSize: NSSize(width: initSize.width, height: .greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        layoutMgr.addTextContainer(container)
+
+        let tv = NSTextView(frame: NSRect(origin: .zero, size: initSize), textContainer: container)
+        tv.minSize = NSSize(width: 0, height: initSize.height)
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.isAutomaticTextReplacementEnabled = false
+        tv.isAutomaticSpellingCorrectionEnabled = false
+        tv.drawsBackground = true
+        tv.backgroundColor = LeadConfirmStyle.inputBg
+        tv.textColor = LeadConfirmStyle.textMain
+        tv.font = .systemFont(ofSize: 13.0, weight: .regular)
+        tv.textContainerInset = NSSize(width: 12, height: 12)
+        tv.setAccessibilityIdentifier("confirm-full-text")
+
+        tScroll.documentView = tv
+        textFrameBox.addSubview(tScroll)
+
+        // 5. Bottom Per-Order Action Bar
+        let bottomBar = LeadConfirmCardBoxView(bg: LeadConfirmStyle.barBg, border: LeadConfirmStyle.line, radius: 0)
+        let btnCancel = LeadConfirmButton(title: "取消", kind: .secondary, identifier: "confirm-cancel-single")
+        btnCancel.target = self
+        btnCancel.action = #selector(handleCancelClicked(_:))
+
+        let footerHint = makeLabel(
+            font: .systemFont(ofSize: 12.0, weight: .medium),
+            color: LeadConfirmStyle.textSub
+        )
+
+        let btnApprove = LeadConfirmButton(title: "仅发送本单", kind: .primary, identifier: "confirm-approve-single")
+        btnApprove.target = self
+        btnApprove.action = #selector(handleApproveClicked(_:))
+
+        bottomBar.addSubview(btnCancel)
+        bottomBar.addSubview(footerHint)
+        bottomBar.addSubview(btnApprove)
+
+        root.addSubview(topBar)
+        root.addSubview(queueCaption)
+        root.addSubview(qScroll)
+        root.addSubview(metaBox)
+        root.addSubview(fullCaption)
+        root.addSubview(textFrameBox)
+        root.addSubview(bottomBar)
+
+        NSLayoutConstraint.activate([
+            topBar.topAnchor.constraint(equalTo: root.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            topBar.heightAnchor.constraint(equalToConstant: 58),
+
+            iconView.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 16),
+            iconView.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 24),
+            iconView.heightAnchor.constraint(equalToConstant: 24),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
+            titleLabel.topAnchor.constraint(equalTo: topBar.topAnchor, constant: 10),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: badgeBox.leadingAnchor, constant: -12),
+
+            subLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            subLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            subLabel.trailingAnchor.constraint(lessThanOrEqualTo: badgeBox.leadingAnchor, constant: -12),
+
+            badgeBox.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16),
+            badgeBox.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            badgeLabel.topAnchor.constraint(equalTo: badgeBox.topAnchor, constant: 5),
+            badgeLabel.bottomAnchor.constraint(equalTo: badgeBox.bottomAnchor, constant: -5),
+            badgeLabel.leadingAnchor.constraint(equalTo: badgeBox.leadingAnchor, constant: 10),
+            badgeLabel.trailingAnchor.constraint(equalTo: badgeBox.trailingAnchor, constant: -10),
+
+            queueCaption.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 10),
+            queueCaption.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            queueCaption.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+
+            qScroll.topAnchor.constraint(equalTo: queueCaption.bottomAnchor, constant: 5),
+            qScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            qScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            qHeight,
+
+            metaBox.topAnchor.constraint(equalTo: qScroll.bottomAnchor, constant: 8),
+            metaBox.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            metaBox.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+
+            m1.topAnchor.constraint(equalTo: metaBox.topAnchor, constant: 9),
+            m1.leadingAnchor.constraint(equalTo: metaBox.leadingAnchor, constant: 12),
+            m1.trailingAnchor.constraint(equalTo: metaBox.trailingAnchor, constant: -12),
+
+            m2.topAnchor.constraint(equalTo: m1.bottomAnchor, constant: 4),
+            m2.leadingAnchor.constraint(equalTo: m1.leadingAnchor),
+            m2.trailingAnchor.constraint(equalTo: m1.trailingAnchor),
+
+            m3.topAnchor.constraint(equalTo: m2.bottomAnchor, constant: 4),
+            m3.leadingAnchor.constraint(equalTo: m1.leadingAnchor),
+            m3.trailingAnchor.constraint(equalTo: m1.trailingAnchor),
+            m3.bottomAnchor.constraint(equalTo: metaBox.bottomAnchor, constant: -9),
+
+            fullCaption.topAnchor.constraint(equalTo: metaBox.bottomAnchor, constant: 10),
+            fullCaption.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            fullCaption.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+
+            textFrameBox.topAnchor.constraint(equalTo: fullCaption.bottomAnchor, constant: 5),
+            textFrameBox.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            textFrameBox.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            textFrameBox.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -12),
+            textFrameBox.heightAnchor.constraint(greaterThanOrEqualToConstant: 150),
+
+            tScroll.topAnchor.constraint(equalTo: textFrameBox.topAnchor, constant: 2),
+            tScroll.leadingAnchor.constraint(equalTo: textFrameBox.leadingAnchor, constant: 2),
+            tScroll.trailingAnchor.constraint(equalTo: textFrameBox.trailingAnchor, constant: -2),
+            tScroll.bottomAnchor.constraint(equalTo: textFrameBox.bottomAnchor, constant: -2),
+
+            bottomBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            bottomBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            bottomBar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            bottomBar.heightAnchor.constraint(equalToConstant: 56),
+
+            btnCancel.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 16),
+            btnCancel.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+
+            btnApprove.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -16),
+            btnApprove.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+
+            footerHint.leadingAnchor.constraint(greaterThanOrEqualTo: btnCancel.trailingAnchor, constant: 12),
+            footerHint.trailingAnchor.constraint(lessThanOrEqualTo: btnApprove.leadingAnchor, constant: -12),
+            footerHint.centerXAnchor.constraint(equalTo: bottomBar.centerXAnchor),
+            footerHint.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+        ])
+
+        win.contentView = root
+        self.panel = win
+        self.queueBadgeBox = badgeBox
+        self.queueBadgeLabel = badgeLabel
+        self.queueScrollView = qScroll
+        self.queueDocView = qDoc
+        self.queueHeightConstraint = qHeight
+        self.metaLine1Label = m1
+        self.metaLine2Label = m2
+        self.metaLine3Label = m3
+        self.fullTextScrollView = tScroll
+        self.fullTextView = tv
+        self.footerHintLabel = footerHint
+        self.cancelButton = btnCancel
+        self.approveButton = btnApprove
     }
 }

@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import contextlib
+import errno
 import json
 import math
+import os
+from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+try:
+    import clients as _clients
+except ImportError:  # pragma: no cover
+    _clients = None
 
 __all__ = ["agy"]
 
@@ -570,29 +580,68 @@ def _parse_json_output(stdout: str) -> Any:
     return parsed_lines[-1] if parsed_lines else None
 
 
-def agy(exe) -> dict:
+@contextlib.contextmanager
+def _safe_cwd():
+    if _clients is not None:
+        with _clients.safe_cwd() as td:
+            yield td
+        return
+    with tempfile.TemporaryDirectory(prefix="probe-") as td:
+        yield td
+
+
+def _raise_if_output_denied(returncode: int, stdout: str, stderr: str) -> None:
+    if _clients is not None:
+        reason = _clients.detect_output_permission_denial(returncode, stdout, stderr)
+        if reason:
+            raise _clients.PermissionDeniedError(reason, errno.EACCES)
+        return
+    combined = f"{stderr}\n{stdout}"
+    if re.search(r"\b(?:EPERM|EACCES)\b|operation\s+not\s+permitted", combined, re.I):
+        raise PermissionError(errno.EACCES, "底层权限被系统拒绝")
+
+
+def agy(exe, *, raise_on_denied: bool = False) -> dict:
     """Query Antigravity CLI quota JSON for Gemini Models (read-only, 35s timeout)."""
 
     if not exe:
         return {}
 
+    env = _clients.environment() if _clients is not None else os.environ.copy()
     try:
-        proc = subprocess.run(
-            [exe, "usage", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=_AGY_TIMEOUT_SECS,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        with _safe_cwd() as td:
+            proc = subprocess.run(
+                [exe, "usage", "--json"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                cwd=td,
+                env=env,
+                timeout=_AGY_TIMEOUT_SECS,
+                check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+    except (OSError, subprocess.SubprocessError) as exc:
+        if raise_on_denied:
+            if _clients is not None and _clients.is_permission_denied(exc):
+                raise _clients.PermissionDeniedError(
+                    _clients.permission_reason(exc),
+                    getattr(exc, "errno", None) or errno.EACCES,
+                ) from None
+            if _clients is None and isinstance(exc, PermissionError):
+                raise
         return {}
 
     if proc.returncode != 0 or not proc.stdout:
+        if raise_on_denied:
+            _raise_if_output_denied(proc.returncode, proc.stdout or "", proc.stderr or "")
         return {}
 
     now_ts = int(time.time())
     payload = _parse_json_output(proc.stdout)
     if payload is None:
+        if raise_on_denied:
+            _raise_if_output_denied(proc.returncode, proc.stdout, proc.stderr or "")
         return {}
 
     # Reject explicit non-success headless envelope.
@@ -603,6 +652,8 @@ def agy(exe) -> dict:
             "SUCCESS",
             "OK",
         ):
+            if raise_on_denied:
+                _raise_if_output_denied(proc.returncode, proc.stdout, proc.stderr or "")
             return {}
 
     five, five_reset, week, week_reset = _extract_agy_from_structured(payload, now_ts)
@@ -622,6 +673,8 @@ def agy(exe) -> dict:
                 )
 
     if five is None and week is None:
+        if raise_on_denied:
+            _raise_if_output_denied(proc.returncode, proc.stdout, proc.stderr or "")
         return {}
 
     return {

@@ -184,8 +184,8 @@ class Lead(TestCase):
         pages = list(L.clients.confirmation_pages(body))
         self.assertEqual(''.join(pages), body)
         self.assertTrue(all(len(page) <= 520 for page in pages))
-        with patch.object(L.clients, 'WIN', False), patch.object(subprocess, 'run') as show:
-            show.side_effect = [subprocess.CompletedProcess([], 0, '下一页\n'.encode()),
-                                subprocess.CompletedProcess([], 0, '取消\n'.encode())]
+        with patch.object(L.clients, 'WIN', False), patch.object(subprocess, 'run') as show, \
+             patch.object(L.clients, '_confirm_mac', return_value=False) as card:
             self.assertFalse(L.clients.confirm(body))
-            self.assertEqual(show.call_count, 2)
+            card.assert_called_once_with(body)
+            show.assert_not_called()

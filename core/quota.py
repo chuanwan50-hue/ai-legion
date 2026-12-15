@@ -2,6 +2,7 @@
 
 import json, datetime, time
 from pathlib import Path
+import clients
 
 
 def cached(provider):
@@ -39,11 +40,20 @@ def cached(provider):
         if provider == "workbuddy":
             return f"喜鹊 {len(rows)} 号共 {sum(x[1] for x in rows):.0f} 积分 · {clock}"
         return f"喜鹊 {len(rows)} 号最高余 {max(x[1] for x in rows):.0f}% · {clock}"
-    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+    except OSError as exc:
+        if clients.is_permission_denied(exc):
+            raise clients.PermissionDeniedError(
+                clients.permission_reason(exc),
+                getattr(exc, "errno", None) or clients.errno.EACCES,
+            ) from None
+        return "未知"
+    except (ValueError, TypeError, AttributeError, KeyError):
         return "未知"
 
 
 def display(s, members):
+    if s.get("refreshBlocked"):
+        return s.get("quota", "未知")
     if s["kind"] == "codex":
         return cached("codex")
     if (
@@ -63,7 +73,7 @@ def display(s, members):
 def read_agy(path):
     import agy_quota
 
-    q = agy_quota.agy(path)
+    q = agy_quota.agy(path, raise_on_denied=True)
     pieces = [
         f"{name}余 {q[k]:.0f}%"
         for k, name in [("five", "5h"), ("week", "周")]

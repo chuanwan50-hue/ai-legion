@@ -8,7 +8,7 @@ root = P(sys.argv[2]).resolve()
 
 
 def run(*args):
-    subprocess.run(args, check=True)
+    subprocess.run(args, check=True, cwd=source)
 
 
 def core(dest):
@@ -28,7 +28,8 @@ def core(dest):
 
 
 def mac():
-    app = root / "河狸工坊.app"
+    testing = "--test" in sys.argv[3:]
+    app = root / ("河狸工坊测试.app" if testing else "河狸工坊.app")
     contents = app / "Contents"
     res = contents / "Resources"
     exe = contents / "MacOS" / "河狸工坊"
@@ -37,11 +38,12 @@ def mac():
         "xcrun",
         "swiftc",
         "-parse-as-library",
+        *(["-D", "LEGION_TEST_BUILD"] if testing else []),
         "-module-cache-path",
         root.parent / "modules",
         "-target",
         "arm64-apple-macosx14.0",
-        source / "mac/Mac.swift",
+        "mac/Mac.swift",
         "-o",
         exe,
     )
@@ -49,10 +51,10 @@ def mac():
     info = dict(
         CFBundleIconFile="AppIcon",
         CFBundleName="河狸工坊",
-        CFBundleDisplayName="河狸工坊",
-        CFBundleIdentifier="org.legionopen.desktop",
-        CFBundleShortVersionString="0.1.7",
-        CFBundleVersion="8",
+        CFBundleDisplayName="河狸工坊测试" if testing else "河狸工坊",
+        CFBundleIdentifier="org.legionopen.desktop.test" if testing else "org.legionopen.desktop",
+        CFBundleShortVersionString="0.1.8",
+        CFBundleVersion="9",
         CFBundleExecutable="河狸工坊",
         CFBundlePackageType="APPL",
         NSHighResolutionCapable=True,
@@ -72,7 +74,10 @@ def mac():
         shutil.copy2(source / "assets" / asset, res / asset)
     core(res / "core")
     shutil.copy2(source / "mac/legion-open", res)
-    shutil.copy2(source / "mac/install.command", root)
+    if testing:
+        (res / "test-channel").write_text("isolated\n")
+    else:
+        shutil.copy2(source / "mac/install.command", root)
     prefix = P(sys.base_prefix)
     if sys.version_info[:2] != (3, 12):
         raise RuntimeError("use standalone Python 3.12 arm64")

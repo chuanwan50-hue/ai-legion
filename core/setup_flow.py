@@ -475,8 +475,10 @@ def describe(d, plan):
             summary += " 确认采用将重新启用所选停用成员。"
         if d.get("paused"):
             summary += "当前已停用，请先恢复使用。"
+        if not clients.WIN:
+            summary += " 采用后，已配置的日常文字单和同渠道返工直接执行。新增按量费用、换人或超范围仍逐单确认。"
         if plan["agyLead"]:
-            summary += (" 新主导会话将允许工坊日常管理，派单仍逐单确认。"
+            summary += (" 新主导会话将允许工坊日常管理。"
                         if plan["routineOps"] else " 日常命令按反重力原有权限确认。")
     plan.update(rationale(plan))
     plan["summary"] = summary

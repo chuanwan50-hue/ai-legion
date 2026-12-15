@@ -559,6 +559,62 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def cost_notice(source):
+    if source["kind"] == "openai":
+        return "兼容接口可能按量扣费。具体账号和金额无法核实，不能保证金额上限。"
+    if source["kind"] == "ollama":
+        return "通过配置的 Ollama 服务处理。工坊无法核实其上游是否按量计费。"
+    return f"使用{source['name']}当前登录的账号或中转余额。具体账号和金额无法核实，不承诺免费。"
+
+
+def configured_dispatch(d, ticket, member, source):
+    """Only a requested text job to the configured destination can run directly."""
+    if (clients.WIN or ticket["kind"] not in ("work", "review") or ticket["output"]
+            or ticket["parallel"] or ticket["replaces"] or member.get("fault")
+            or source.get("secret") or source.get("refreshBlocked")):
+        return False
+    role = "prefer" if ticket["kind"] == "work" else "review"
+    assigned = d.get(role)
+    if assigned and assigned != member["id"]:
+        return False
+    if ticket["retryOf"]:
+        old = by(d, "jobs", ticket["retryOf"])
+        if (old["member"], old["model"], old["source"]) != (member["id"], member["model"], source["id"]):
+            return False
+    if source["kind"] == "ollama":
+        from urllib.parse import urlsplit
+        return (urlsplit(source["endpoint"]).hostname in {"localhost", "127.0.0.1", "::1"}
+                and not member["model"].lower().endswith((":cloud", "-cloud")))
+    if source["kind"] not in clients.TOOLS:
+        return False
+    # A configured member, or a verified model selected in smart mode. An
+    # explicit one-off override or an unknown relay still goes to the user.
+    if not assigned and not (member.get("lastProbe") and d.get("lockedRoles")):
+        return False
+    model = member["model"].lower().removeprefix("custom-local:")
+    if source["kind"] == "codebuddy":
+        return model.startswith("workbuddy/")
+    if source["kind"] == "claude" or "/" in model:
+        return False
+    return source["kind"] in ("codex", "agy")
+
+
+def approval_digest(d, t, member, source, material):
+    # A preview may outlive the process that created it. Bind only stable
+    # routing fields, not transient quota values or the user's credentials.
+    fields = {
+        "ticket": {k: v for k, v in t.items() if k != "binding"},
+        "recipient": [member["id"], member["model"], member["name"]],
+        "route": [source[k] for k in ("id", "name", "kind", "endpoint")],
+        "tool": setup_flow.fingerprint(source["kind"], source["endpoint"]),
+        "billing": cost_notice(source), "usesVault": bool(source.get("secret")), "material": material,
+        "revision": [d["rev"], d["lead"], d.get("leadEpoch", 0)],
+        "panel": os.getenv("LEGION_PANEL_SESSION", ""),
+        "launch": os.getenv("LEGION_LAUNCH", ""),
+    }
+    return digest(json.dumps(fields, ensure_ascii=False, sort_keys=True))
+
+
 def preview(d, a, *, retry=False):
     require(retry or not a.get("retryOf"), "请从原始工单预览返工")
     require(not a.get("fileAccess") and not a.get("writeAccess"), "当前只支持文字任务")
@@ -586,10 +642,12 @@ def preview(d, a, *, retry=False):
     s = by(d, "sources", m["source"])
     k = a.get("kind", "work")
     lead = by(d, "members", d["lead"])
+    ticket = uid()
     summary = (
+        f"单号 {ticket[:8]} · {cost_notice(s)}\n"
         f"主导请求 {lead['name']}（{lead['model']}，实际未核实） → {m['name']}（{s['name']}）\n请求 {m['model']} · 仅此一单，有效期 5 分钟\n"
         f"连接 {s['endpoint']}\n发送任务文字及适用的工作要求，不自动修改项目。"
-        "\n会使用该工具的登录、套餐或余额，费用未知，不承诺免费。不自动换渠道。\n"
+        "\n不自动换渠道。\n"
         + f"任务正文 {len(prompt)} 字"
     )
     reason = (
@@ -658,17 +716,26 @@ def preview(d, a, *, retry=False):
     output = ""
     if a.get("output"):
         folder = Path(a.get("folder", "")).expanduser()
-        require(
-            folder.is_absolute() and folder.is_dir(), "保存文件需要指定已存在的绝对目录"
-        )
+        require(folder.is_absolute(), "保存文件需要指定已存在的绝对目录")
         name = check_text(a["output"], "文件名")
         require(
             re.fullmatch(r"[\w .-]+\.(?:txt|md|csv|json)", name, re.I)
             and not name.startswith("."),
             "仅可保存为本目录内的新文本文件",
         )
-        dest = folder.resolve() / name
-        require(not dest.exists() and not dest.is_symlink(), "目标已存在，未覆盖")
+        raw_target = str(folder / name)
+        try:
+            require(folder.is_dir(), "保存文件需要指定已存在的绝对目录")
+            dest = folder.resolve() / name
+            require(not dest.exists() and not dest.is_symlink(), "目标已存在，未覆盖")
+            if not clients.WIN and not os.access(dest.parent, os.W_OK | os.X_OK):
+                raise PermissionError(clients.errno.EACCES, "Permission denied")
+        except OSError as exc:
+            if clients.is_permission_denied(exc):
+                raise ValueError(
+                    f"导出文件权限被系统拒绝，保留原路径 {raw_target}，未迁移且未重试。请检查目录访问权限或另选保存位置。"
+                ) from None
+            raise ValueError("保存文件需要指定已存在的绝对目录") from None
         output = str(dest)
         summary += "\n另存新文件 " + output
     material = outgoing(d, k, prompt)
@@ -683,7 +750,7 @@ def preview(d, a, *, retry=False):
         retryOf=a.get("retryOf", ""),
         parallel=parallel,
         replaces=replaces,
-        id=uid(),
+        id=ticket,
         expires=time.time() + 300,
         member=m["id"],
         prompt=prompt,
@@ -692,8 +759,10 @@ def preview(d, a, *, retry=False):
         lead=d["lead"],
         summary=summary,
     )
+    t["configured"] = configured_dispatch(d, t, m, s)
+    t["binding"] = approval_digest(d, t, m, s, material)
     d["tickets"] = d["tickets"][-31:] + [t]
-    return dict(ticket=t["id"], summary=summary + "\n\n实际发送全文\n" + material, member=m["id"])
+    return dict(ticket=t["id"], configured=t["configured"], summary=summary + f"\n实际发送共 {len(material)} 字\n\n实际发送全文\n" + material, member=m["id"])
 
 
 INSTRUCTIONS = {
@@ -710,6 +779,16 @@ def outgoing(d, kind, prompt):
 
 
 def run(ticket):
+    # Reading the credential store can block on the OS. Do that before the
+    # final, atomic ticket consumption so a pause or expiry wins the race.
+    with store() as d:
+        t = next((x for x in d["tickets"] if x["id"] == ticket), None)
+        require(t, "请重新预览，确认已用过、过期或成员设置有变化")
+        m = by(d, "members", t["member"])
+        s = by(d, "sources", m["source"])
+        require(t.get("binding") == approval_digest(d, t, m, s, outgoing(d, t["kind"], t["prompt"])),
+                "确认内容或会话已变化，请重新预览")
+    key = read_key(s) if s["kind"] not in clients.TOOLS else ""
     with store() as d:
         t = next((x for x in d["tickets"] if x["id"] == ticket), None)
         require(t, "请重新预览，确认已用过、过期或成员设置有变化")
@@ -720,6 +799,11 @@ def run(ticket):
             old["replacedBy"] = ticket
         m = choose(d, t)
         s = by(d, "sources", m["source"])
+        if t.get("configured"):
+            require(configured_dispatch(d, t, m, s), "分工或费用渠道已变更，请重新预览")
+        msg = outgoing(d, t["kind"], t["prompt"])
+        require(t.get("binding") == approval_digest(d, t, m, s, msg),
+                "发送内容、接收方、费用渠道或会话有变化，请重新预览")
         sig = digest(t["kind"] + "\n" + t["prompt"].strip())
 
         # Parallel work needs explicit targeting. Never reuse an output slot.
@@ -766,6 +850,7 @@ def run(ticket):
             fromJobs=t.get("fromJobs", []),
             replaces=t.get("replaces", ""),
             comparison=t.get("parallel", False),
+            configured=t.get("configured", False),
             preferred=d["prefer"] if t["kind"] == "work" else d["review"],
             sourceName=s["name"],
             policy=d.get("policy", "tested"),
@@ -809,7 +894,6 @@ def run(ticket):
         with store() as team:
             return by(team, "jobs", job["id"])["status"] != "运行中"
 
-    msg = outgoing(d, t["kind"], t["prompt"])
     served = ""
     result = {}
     try:
@@ -819,7 +903,7 @@ def run(ticket):
             result = network().complete(
                 s["kind"],
                 s["endpoint"],
-                read_key(s),
+                key,
                 m["model"],
                 msg,
                 include_receipt=True,
@@ -892,9 +976,12 @@ def run(ticket):
                 require(dest.parent.resolve() == dest.parent, "工作目录已被替换")
                 with dest.open("x", encoding="utf8") as f:
                     f.write(answer)
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
                 status = "待核查"
-                answer = "未写入指定文件。请检查路径或同名文件。\n" + answer
+                j["unsavedReply"] = answer
+                j["replyStatus"] = "异构未核实" if j["kind"] in ("blind", "critic") else "已完成"
+                why = f"文件夹权限被拒绝，原路径 {output} 未迁移。" if clients.is_permission_denied(exc) else ""
+                answer = why + "已有交回，未写入指定文件。请重试保存或重新选择文件夹，无需重新派单。\n" + answer
         j.update(answer=answer, status=status, end=time.time(), served=served)
         if isinstance(result, dict):
             j["receiptId"] = result.get("receiptId", "")
@@ -919,18 +1006,141 @@ LEAD_WRITES = {"create_project", "assess", "accept_project", "retry_preview"}
 LEAD_HELP = (
     "先用 state 回读当前成员、项目和回复。下列命令使用同一入口。"
     "create_project 从标准输入读 JSON {title,parts:[{title,prompt}]}，只创建计划。"
-    "dispatch --project 计划编号 --part 子项编号 从标准输入读原要求，用户逐单确认。"
+    "dispatch --project 计划编号 --part 子项编号 从标准输入读原要求，按已配置分工直接执行普通文字单，新增费用或超范围由工坊请求确认。"
     "独立文字单用 dispatch，按需加 --member 成员编号。补做已收尾单用 --replace-job 原编号并点名。"
     "同文对照需明确授权并加 --parallel。"
     "用户要求硬预算时用 --budget 金额，此版本无法保证上限会暂停，不能省略。"
     "普通 review 是自查。双盲或挑刺必须使用面板，不能降级为普通审稿充数。"
     "assess 从标准输入读 JSON {id,receipt,decision,evidence}，receipt 必须取自刚核对的 state.jobs。"
     "decision 可用 accept 或 rework，补核通过用 approve，终止用 stop。"
-    "retry_preview --id 工单编号只预览；dispatch_retry --id 工单编号再经用户确认。"
+    "retry_preview --id 工单编号只预览；dispatch_retry --id 工单编号交回原人一次，费用或范围有变才另问。"
     "accept_project 读取 JSON {id,deliverable,evidence,sources:[{job,receipt}]}，"
     "正文与核对依据分开，sources 按子单顺序使用 state.projects 内的 mergeSources。"
     "禁止使用 run 代替用户确认。配置、分工或规则改变后重新读 guidance。"
 )
+
+
+def _is_workbuddy_source(d, sid):
+    members = [m for m in d["members"] if m["source"] == sid]
+    return bool(members) and all(
+        m["model"].removeprefix("custom-local:").startswith("workbuddy/")
+        for m in members
+    )
+
+
+def _check_refresh_executable(kind, ep):
+    try:
+        return clients.executable(kind, ep)
+    except OSError as exc:
+        if clients.is_permission_denied(exc):
+            raise clients.PermissionDeniedError(
+                clients.permission_reason(exc),
+                getattr(exc, "errno", None) or clients.errno.EACCES,
+            ) from None
+        raise
+    except ValueError:
+        p = Path(ep).expanduser()
+        try:
+            if (
+                p.is_absolute()
+                and p.stem.lower() == kind
+                and p.is_file()
+                and not os.access(p, os.X_OK)
+            ):
+                raise clients.PermissionDeniedError(
+                    "底层权限被系统拒绝（EACCES），已暂停后台刷新；授权后可手动重试",
+                    clients.errno.EACCES,
+                ) from None
+        except clients.PermissionDeniedError:
+            raise
+        except OSError as exc:
+            if clients.is_permission_denied(exc):
+                raise clients.PermissionDeniedError(
+                    clients.permission_reason(exc),
+                    getattr(exc, "errno", None) or clients.errno.EACCES,
+                ) from None
+        raise
+
+
+def _source_view(s, quota_text):
+    blocked = bool(s.get("refreshBlocked", False))
+    reason = str(s.get("refreshReason") or "") if blocked else ""
+    item = {k: v for k, v in s.items() if k != "refreshingAt"}
+    item.update(
+        quota=quota_text,
+        refreshBlocked=blocked,
+        refreshReason=reason,
+    )
+    return item
+
+
+def _refresh_one(sid, *, manual=False):
+    now = time.time()
+    with store() as d:
+        if manual:
+            s = by(d, "sources", sid)
+        else:
+            s = next((x for x in d["sources"] if x["id"] == sid), None)
+            if not s or s.get("refreshBlocked"):
+                return
+        if now - s.get("refreshingAt", 0) < 60:
+            return
+        s["refreshingAt"] = now
+        kind = s["kind"]
+        ep = s["endpoint"]
+        is_wb = kind == "codebuddy" and _is_workbuddy_source(d, sid)
+    outcome = "error"
+    value = None
+    rem = None
+    reason = ""
+    try:
+        if kind == "agy":
+            exe = _check_refresh_executable("agy", ep)
+            value, rem = quota.read_agy(exe)
+            if rem is not None or (isinstance(value, str) and value != "未知"):
+                outcome = "ok"
+            else:
+                outcome = "error"
+        elif kind == "codex" or is_wb:
+            if manual:
+                _check_refresh_executable(kind, ep)
+            value = quota.cached("codex" if kind == "codex" else "workbuddy")
+            outcome = "ok"
+        elif kind in clients.TOOLS:
+            _check_refresh_executable(kind, ep)
+            outcome = "ok"
+        else:
+            network().validate(kind, ep)
+            outcome = "ok"
+    except Exception as exc:
+        if clients.is_permission_denied(exc):
+            outcome = "denied"
+            reason = clients.permission_reason(exc)
+        else:
+            outcome = "error"
+    finally:
+        with store() as d:
+            cur = next((x for x in d["sources"] if x["id"] == sid), None)
+            if cur is not None:
+                cur.pop("refreshingAt", None)
+                if cur["kind"] == kind and cur["endpoint"] == ep:
+                    if outcome == "denied":
+                        cur["refreshBlocked"] = True
+                        cur["refreshReason"] = reason
+                    elif outcome == "ok":
+                        cur["refreshBlocked"] = False
+                        cur["refreshReason"] = ""
+                        if kind == "agy":
+                            cur.update(quota=value, remaining=rem, checked=time.time())
+                        elif value is not None:
+                            cur["quota"] = value
+                            if value != "未知" or manual:
+                                cur["checked"] = time.time()
+                    elif not cur.get("refreshBlocked"):
+                        cur["refreshBlocked"] = False
+                        cur["refreshReason"] = ""
+                        if kind == "agy":
+                            cur.update(quota="未知", remaining=None, checked=time.time())
 
 
 def require_lead(d, *, reading=False):
@@ -968,38 +1178,81 @@ def action(a):
         raise ValueError("主导会话不能自行批准发单、修改设置或结清待核查任务")
     if op in setup_flow.OPS:
         return setup_flow.action(sys.modules[__name__], a)
+    if op == "save_reply":
+        # Only retry the local write. Never re-dispatch a finished request.
+        with store() as d:
+            j = by(d, "jobs", a["id"])
+            require(j["status"] == "待核查" and j.get("unsavedReply") and j.get("output"),
+                    "没有待保存的交回")
+            original = Path(j["output"])
+            folder = Path(a.get("folder") or original.parent)
+            require(folder.is_absolute(), "请重新选择文件夹")
+            try:
+                require(folder.resolve(strict=True) == folder, "保存目录已改变，请重新选择")
+                dest = folder / original.name
+                with dest.open("x", encoding="utf8") as f:
+                    f.write(j["unsavedReply"])
+            except FileExistsError:
+                raise ValueError("同名文件已存在，未覆盖。请选择其他文件夹。") from None
+            except OSError:
+                raise ValueError("保存失败，已保留交回。请检查文件夹访问权限再试。") from None
+            reply = j.pop("unsavedReply")
+            j.update(answer=reply, output=str(dest), status=j.pop("replyStatus"),
+                     receivedAt=j.get("end", time.time()), receipt=digest(reply))
+            return {"saved": True}
+    if op == "discard_preview":
+        with store() as d:
+            d["tickets"] = [t for t in d["tickets"] if t["id"] != a["ticket"]]
+        return {}
     if op == "run":
         return run(a["ticket"])
     if op == "discover":
         return discover(a)
     if op == "refresh":
+        if "manual" in a:
+            require(type(a["manual"]) is bool, "重试参数无效")
+        manual = a.get("manual") is True
+        if manual:
+            sid = a.get("id")
+            require(isinstance(sid, str) and sid.strip(), "请指定要重试的来源")
+            with store() as d:
+                by(d, "sources", sid)
+            _refresh_one(sid, manual=True)
+            return action({"v": 1, "op": "state"})
         with store() as d:
             if d.get("paused"):
                 return {}
+            now = time.time()
             active = {x["source"] for x in d["members"] if x["enabled"]}
-            sources = [
-                s["id"]
-                for s in d["sources"]
-                if s["kind"] == "agy"
-                and s["id"] in active
-                and time.time() - s.get("checked", 0)
-                > (900 if any(busy(j) for j in d["jobs"]) else 7200)
-            ]
-            for sid in sources:
-                by(d, "sources", sid)["checked"] = time.time()
-                by(d, "sources", sid).update(remaining=None, quota="更新中")
+            has_busy = any(busy(j) for j in d["jobs"])
+            target_id = a.get("id")
+            if target_id:
+                by(d, "sources", target_id)
+            sources = []
+            for s in d["sources"]:
+                if target_id and s["id"] != target_id:
+                    continue
+                if not target_id and s["id"] not in active:
+                    continue
+                if s.get("refreshBlocked") or now - s.get("refreshingAt", 0) < 60:
+                    continue
+                if s["kind"] == "agy":
+                    if now - s.get("checked", 0) > (900 if has_busy else 7200):
+                        sources.append(s["id"])
+                elif s["kind"] == "codex" or (
+                    s["kind"] == "codebuddy" and _is_workbuddy_source(d, s["id"])
+                ):
+                    if now - s.get("checked", 0) > (60 if has_busy else 300):
+                        sources.append(s["id"])
         for sid in sources:
-            action(dict(v=1, op="quota", id=sid))
+            _refresh_one(sid, manual=False)
         return {}
     if op == "quota":
         with store() as d:
             s = by(d, "sources", a["id"])
-        if s["kind"] == "agy":
-            value, remaining = quota.read_agy(clients.executable("agy", s["endpoint"]))
-            with store() as d:
-                by(d, "sources", a["id"]).update(
-                    quota=value, remaining=remaining, checked=time.time()
-                )
+            blocked = bool(s.get("refreshBlocked"))
+        if not blocked:
+            _refresh_one(a["id"], manual=False)
         return action({"v": 1, "op": "state"})
     if op in ("dispatch", "dispatch_retry"):
         with store() as d:
@@ -1015,7 +1268,7 @@ def action(a):
                 info = preview(d, a)
         confirmed = False
         try:
-            confirmed = clients.confirm(info["summary"])
+            confirmed = info["configured"] or clients.confirm(info["summary"])
             require(confirmed, "没有授权，本单未发送")
             return run(info["ticket"])
         finally:
@@ -1154,15 +1407,47 @@ def action(a):
                 and m["family"] != "unknown"
                 for j in d["jobs"]
             )
-        payload["sources"] = [
-            dict(
-                s,
-                quota=quota.display(
-                    s, [m for m in d["members"] if m["source"] == s["id"]]
-                ),
-            )
-            for s in d["sources"]
-        ]
+        newly_blocked = []
+        cached_updates = []
+        rendered_sources = []
+        for s in d["sources"]:
+            members = [m for m in d["members"] if m["source"] == s["id"]]
+            view_src = s
+            try:
+                q_text = quota.display(s, members)
+                if (
+                    not s.get("refreshBlocked")
+                    and s["kind"] in ("codex", "codebuddy")
+                    and q_text != "未知"
+                    and q_text != s.get("quota")
+                ):
+                    ts = time.time()
+                    cached_updates.append((s["id"], q_text, ts))
+                    view_src = dict(s, quota=q_text, checked=ts)
+            except Exception as exc:
+                if clients.is_permission_denied(exc):
+                    reason = clients.permission_reason(exc)
+                    newly_blocked.append((s["id"], reason))
+                    view_src = dict(s, refreshBlocked=True, refreshReason=reason)
+                    q_text = s.get("quota", "未知")
+                else:
+                    q_text = "未知"
+            rendered_sources.append(_source_view(view_src, q_text))
+        if newly_blocked or cached_updates:
+            with store() as d2:
+                for sid, q_text, ts in cached_updates:
+                    cur = next((x for x in d2["sources"] if x["id"] == sid), None)
+                    if cur is not None and not cur.get("refreshBlocked"):
+                        cur.update(quota=q_text, checked=ts)
+                for sid, reason in newly_blocked:
+                    cur = next((x for x in d2["sources"] if x["id"] == sid), None)
+                    if cur is not None:
+                        cur["refreshBlocked"] = True
+                        cur["refreshReason"] = reason
+        payload["sources"] = rendered_sources
+        for j in payload["jobs"]:
+            if j.pop("unsavedReply", None):
+                j["savePending"] = j["status"] == "待核查"
         return workshop.present(d, payload)
     with store() as d:
         if os.getenv("LEGION_LAUNCH") and op in LEAD_WRITES:
@@ -1273,7 +1558,9 @@ def main():
         print(json.dumps(dict(ok=True, data=data), ensure_ascii=False))
     except Exception as exc:
         reason = (
-            str(exc)
+            exc.reason
+            if isinstance(exc, clients.PermissionDeniedError)
+            else str(exc)
             if type(exc) == ValueError
             else "请求失败，请核对工具、文件权限或连接配置"
         )
