@@ -10,7 +10,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 
-namespace AiLegion
+namespace BeaverWorkshop
 {
     // ======================== 第 3 页：成员管理 (RosterView · V04 + V19) ========================
 

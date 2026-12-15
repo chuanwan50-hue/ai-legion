@@ -56,6 +56,7 @@ class Setup(unittest.TestCase):
         self.models[1:] = []
         p = do("plan")
         self.assertIn("自查", p["summary"])
+        self.assertIn("河狸工坊最多发起 1 次短测试", p["summary"])
         do("apply_plan", token=p["token"])
         self.assertEqual(L.clients.call.call_count, 1)
         old = do("settings")["active"]

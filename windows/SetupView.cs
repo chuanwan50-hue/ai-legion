@@ -8,7 +8,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 
-namespace AiLegion
+namespace BeaverWorkshop
 {
     // V8 分工配置页（B1 左右分栏 + 三岗圆标 + 内联候选抽屉 + 实色纸面手选弹窗 + 执行偏好 + 草稿与验证）
     internal sealed class SetupView : Grid

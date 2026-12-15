@@ -1,4 +1,6 @@
-"""Offline unit tests for providers.py using stdlib unittest and mocks only.
+"""河狸工坊服务连接的离线测试。
+
+兼容性断言固定校验旧版系统凭据标识，避免改名后已有连接失效。
 
 Never calls real OS credential vaults, real networks, or real LLM services.
 """

@@ -10,7 +10,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 
-namespace AiLegion
+namespace BeaverWorkshop
 {
     // ======================== 河狸工坊 V8 主窗口（五页顶栏导航 + 纸面弹窗层） ========================
 

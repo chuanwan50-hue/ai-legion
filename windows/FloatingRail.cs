@@ -16,7 +16,7 @@ using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
-namespace AiLegion
+namespace BeaverWorkshop
 {
     internal sealed class RailPrefsData
     {

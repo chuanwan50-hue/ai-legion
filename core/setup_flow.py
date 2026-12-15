@@ -530,7 +530,7 @@ def describe(d, plan):
         )
         if desktop:
             launch = "Codex 桌面主导不短测、不开终端，不切换原聊天型号。请另行接入项目并核对校验码，授权这条聊天。"
-        summary = f"{warning}{names}。军团最多发起 {len(plan['tests'])} 次短测试。{launch}使用现有账号，可能消耗额度或产生费用，客户端内部用量另计。"
+        summary = f"{warning}{names}。河狸工坊最多发起 {len(plan['tests'])} 次短测试。{launch}使用现有账号，可能消耗额度或产生费用，客户端内部用量另计。"
         if any(x["kind"] in clients.TOOLS for x in selected):
             summary += " 账号由客户端选择，换号后请重扫。"
         if any(x["status"].startswith("已停用") for x in selected):

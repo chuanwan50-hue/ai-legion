@@ -7815,7 +7815,7 @@ struct AddMemberSheetView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("添加军团成员")
+                Text("添加河狸工坊成员")
                     .font(.system(size: 18, weight: .bold))
                 Spacer()
                 Button("关闭") {

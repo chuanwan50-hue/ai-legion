@@ -39,6 +39,7 @@ __all__ = [
 
 SUPPORTED_KINDS = frozenset({"openai", "ollama"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# 河狸工坊沿用旧版系统凭据标识，改名会导致已保存的连接无法读取。
 VAULT_SERVICE = "AI-Legion-Open-v1"
 
 DISCOVER_TIMEOUT = 15.0
@@ -960,7 +961,7 @@ def _win_vault_delete(ref: str) -> None:
 
 
 def vault_put(ref: str, key: str) -> None:
-    """Store or update a secret under fixed service AI-Legion-Open-v1 for UUID ref."""
+    """Store or update a secret for the UUID reference using VAULT_SERVICE."""
     norm_ref = _validate_ref(ref)
     secret_b = _validate_vault_secret(key)
     if sys.platform == "darwin":
@@ -973,7 +974,7 @@ def vault_put(ref: str, key: str) -> None:
 
 
 def vault_get(ref: str) -> str:
-    """Retrieve a secret under fixed service AI-Legion-Open-v1 for UUID ref."""
+    """Retrieve a secret for the UUID reference using VAULT_SERVICE."""
     norm_ref = _validate_ref(ref)
     if sys.platform == "darwin":
         return _mac_vault_get(norm_ref)
@@ -983,7 +984,7 @@ def vault_get(ref: str) -> str:
 
 
 def vault_delete(ref: str) -> None:
-    """Delete a secret under fixed service AI-Legion-Open-v1 for UUID ref (idempotent if absent)."""
+    """Delete a secret for the UUID reference using VAULT_SERVICE (idempotent if absent)."""
     norm_ref = _validate_ref(ref)
     if sys.platform == "darwin":
         _mac_vault_delete(norm_ref)

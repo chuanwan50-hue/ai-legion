@@ -8,7 +8,7 @@
     <ApplicationIcon>../assets/AppIcon.ico</ApplicationIcon>
     <Product>河狸工坊</Product>
     <Title>河狸工坊</Title>
-    <RootNamespace>AiLegion</RootNamespace>
+    <RootNamespace>BeaverWorkshop</RootNamespace>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <DebugType>none</DebugType>

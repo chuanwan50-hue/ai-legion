@@ -1,3 +1,4 @@
+# 河狸工坊 · 本机文件和临时数据
 .DS_Store
 __pycache__/
 *.py[cod]
@@ -7,6 +8,8 @@ __pycache__/
 *.log
 .env*
 .venv/
+
+# 构建产物与分发包
 build/
 out/
 **/bin/

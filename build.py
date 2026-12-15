@@ -74,7 +74,7 @@ def mac():
     ):
         shutil.copy2(source / "assets" / asset, res / asset)
     core(res / "core")
-    shutil.copy2(source / "mac/legion-open", res)
+    shutil.copy2(source / "mac/beaver-workshop", res / "legion-open")
     if testing:
         (res / "test-channel").write_text("isolated\n")
     else:
@@ -122,7 +122,7 @@ def windows():
     run(
         "dotnet",
         "publish",
-        source / "windows/LegionOpen.csproj",
+        source / "windows/BeaverWorkshop.csproj",
         "-c",
         "Release",
         "--artifacts-path",
@@ -133,7 +133,7 @@ def windows():
     core(root / "core")
     with zipfile.ZipFile(payload) as z:
         z.extractall(root / "runtime")
-    shutil.copy2(source / "windows/legion-open.cmd", root)
+    shutil.copy2(source / "windows/beaver-workshop.cmd", root / "legion-open.cmd")
     import json, os
 
     deps = root / "河狸工坊.deps.json"

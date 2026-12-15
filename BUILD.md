@@ -33,6 +33,9 @@ python3.12 -B pack.py ../out/河狸工坊-Windows ../out/河狸工坊-Windows.zi
 新建空白用户目录复测时，设 LEGION_HOME 指到未用过的独立绝对目录。它只隔离本版分工和工单，不隔离第三方客户端的登录。真实模型测试需要另行确认任务与费用。Windows 的双击、托盘、进程调用、系统凭据和退出卸载需要从实际 Windows 环境另行验证。
 
 ## 代码入口
+
+河狸工坊的启动脚本源文件为 `mac/beaver-workshop` 和 `windows/beaver-workshop.cmd`。打包时保留已发布的命令名 `legion-open` 和 `legion-open.cmd`，已有项目接入、数据目录和凭据标识无需迁移。
+
 - core/legion.py 接收标准输入中的版本 1 JSON，或处理命令行。配置和工单存于本版 SQLite。调度先 preview，再凭短期 ticket 发单。
 - core/clients.py 负责本机工具发现、执行、唤起及主导确认。core/providers.py 处理兼容服务、本地服务与凭据库。core/quota.py 和 core/agy_quota.py 负责可用的额度来源。
 - mac/Mac.swift 和 windows/App.cs 负责两端原生界面。勿把外部命令、用户资料、服务商密钥和实测记录放进源码包。

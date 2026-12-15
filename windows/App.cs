@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
 
-namespace AiLegion
+namespace BeaverWorkshop
 {
     public static class Program
     {

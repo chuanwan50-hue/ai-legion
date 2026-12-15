@@ -1,4 +1,8 @@
-"""Usage: python pack.py FOLDER OUTPUT.zip"""
+"""打包河狸工坊并输出 SHA-256 校验值。
+
+用法：python pack.py FOLDER OUTPUT.zip
+示例：python pack.py out/河狸工坊-Mac out/Beaver-Workshop-0.1.10-Mac.zip
+"""
 
 import pathlib, sys, zipfile, hashlib
 

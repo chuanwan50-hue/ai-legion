@@ -8,7 +8,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 
-namespace AiLegion
+namespace BeaverWorkshop
 {
     // ======================== 第 4 页：任务记录 (TasksView · V05-V10 + V17 + V19) ========================
 
