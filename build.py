@@ -188,4 +188,4 @@ def windows():
 if __name__ == "__main__":
     root.mkdir(parents=True, exist_ok=False)
     {"mac": mac, "windows": windows}[sys.argv[1]]()
-    shutil.copy2(source / "README.md", root / "README.md")
+    shutil.copy2(source / "GUIDE.md", root / "README.md")
