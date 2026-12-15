@@ -373,6 +373,7 @@ struct LegionState: Equatable, Codable {
     var days: Int = 0
     var until: TimeInterval = 0
     var paused: Bool = false
+    var leadMode: String = ""
     var leadEpoch: Int = 0
     var rev: Int = 0
     var policy: String = ""
@@ -396,6 +397,7 @@ struct LegionState: Equatable, Codable {
         self.days = c.flexInt(.days, default: 0)
         self.until = (try? c.decode(Double.self, forKey: .until)) ?? 0
         self.paused = c.flexBool(.paused, default: false)
+        self.leadMode = c.flexString(.leadMode)
         self.leadEpoch = c.flexInt(.leadEpoch, default: 0)
         self.rev = c.flexInt(.rev, default: 0)
         self.policy = c.flexString(.policy)
@@ -618,6 +620,7 @@ struct PlanData: Equatable, Codable {
 
     var token: String = ""
     var items: [PlanCandidateItem] = []
+    var desktopLead = false
     var agyLead = false
     var routineOps = false
     var pick: [String] = ["", "", ""]
@@ -632,6 +635,7 @@ struct PlanData: Equatable, Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.token = c.flexString(.token)
         self.items = (try? c.decodeIfPresent([PlanCandidateItem].self, forKey: .items)) ?? []
+        self.desktopLead = c.flexBool(.desktopLead, default: false)
         self.agyLead = c.flexBool(.agyLead, default: false)
         self.routineOps = c.flexBool(.routineOps, default: false)
         self.pick = SettingsData.padThreeStrings(c.flexStringArray(.pick))
@@ -741,8 +745,8 @@ extension KeyedDecodingContainer {
 enum AppBuildIdentity {
     static let appDisplayName = "河狸工坊"
     static let appBundleName = "河狸工坊.app"
-    static let expectedShortVersion = "0.1.8"
-    static let expectedBundleVersion = "9"
+    static let expectedShortVersion = "0.1.10"
+    static let expectedBundleVersion = "11"
 
     #if LEGION_TEST_BUILD
     static let isTestBuild = true
@@ -2688,7 +2692,7 @@ final class LegionStore: ObservableObject {
     }
 
     func performBackgroundQuotaRefresh() async {
-        guard !isSelfCheck, !state.sources.isEmpty else { return }
+        guard !isSelfCheck, !isGloballyPaused, !state.sources.isEmpty else { return }
         if let rec = queryBlockStore.blockRecord(for: "refresh") {
             isRefreshQueryBlocked = true
             quotaRefreshError = QueryPermissionBlockStore.formatBlockedDisplay(
@@ -3243,6 +3247,11 @@ final class LegionStore: ObservableObject {
         return sourceIDOrName.isEmpty ? "未知来源" : sourceIDOrName
     }
 
+    func isCodexMember(_ member: MemberItem?) -> Bool {
+        guard let member else { return false }
+        return state.sources.contains { $0.id == member.source && $0.kind == "codex" }
+    }
+
     static func isJobRunning(_ status: String) -> Bool {
         ["运行中", "取消中", "已请求", "已接单", "执行中", "running", "queued"].contains(status.lowercased())
     }
@@ -3377,20 +3386,29 @@ final class LegionStore: ObservableObject {
 
     // MARK: Mutations
 
-    func selectRole(role: String, memberId: String, days: Int? = nil) {
+    func selectRole(role: String, memberId: String, days: Int? = nil, leadMode: String? = nil) {
         let targetDays = days ?? state.days
         if role == "prefer" && memberId == state.prefer && targetDays == state.days { return }
+        let isLeadSelection = (role == "lead" && !memberId.isEmpty)
+        let isCodexLead = isLeadSelection && isCodexMember(state.members.first { $0.id == memberId })
+        let requestedLeadMode = isCodexLead ? (leadMode ?? "desktop") : nil
         Task {
             do {
-                _ = try await CoreIPC.send([
+                var payload: [String: Any] = [
                     "op": "select",
                     "role": role,
                     "id": memberId,
                     "days": targetDays
-                ])
+                ]
+                if let requestedLeadMode {
+                    payload["leadMode"] = requestedLeadMode
+                }
+                _ = try await CoreIPC.send(payload)
                 actionError = nil
-                if role == "lead" && !memberId.isEmpty {
-                    noticeMessage = "已请求新主导会话，实际型号以客户端回执为准。原聊天不变。"
+                if isLeadSelection {
+                    noticeMessage = requestedLeadMode == "desktop"
+                        ? "已选 Codex 桌面主导，未打开终端。请在分工配置中接入项目并授权这条聊天。实际型号未核实。"
+                        : "已请求新主导会话，实际型号以客户端回执为准。原聊天不变。"
                 }
                 await refreshState()
                 if hasLoadedSettings { await loadSettings(preserveErrors: true) }
@@ -3674,6 +3692,31 @@ final class LegionStore: ObservableObject {
         }
     }
 
+    // Wait for an earlier manual resume to finish before persisting the exit pause.
+    func pauseForQuit() async throws {
+        let deadline = ContinuousClock.now + .seconds(12)
+        while isTogglingPause {
+            guard ContinuousClock.now < deadline else { throw LegionCoreError.coreRejected("上一次启停操作仍在进行。") }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        isTogglingPause = true
+        defer { isTogglingPause = false }
+        _ = try await CoreIPC.send(["op": "pause", "paused": true])
+        let raw = try await CoreIPC.send(["op": "settings"])
+        let saved = try JSONDecoder().decode(SettingsData.self, from: raw)
+        guard saved.paused else { throw LegionCoreError.coreRejected("没有读到已暂停状态。") }
+        // The pause is committed even when a user edited the registration by hand.
+        if !isSelfCheck {
+            let stateData = try await CoreIPC.send(["op":"chat_state"])
+            let link = try JSONDecoder().decode(ChatLinkState.self,from:stateData)
+            if link.pending && link.registered { _ = try await CoreIPC.send(["op":"chat_off"]) }
+        }
+        state.paused = true
+        settings = saved
+        latestPlanToken = ""
+        activePlan = nil
+    }
+
     func toggleGlobalPause(to targetPaused: Bool) {
         guard !isTogglingPause else { return }
         isTogglingPause = true
@@ -3689,8 +3732,8 @@ final class LegionStore: ObservableObject {
                 ])
                 state.paused = targetPaused
                 settings?.paused = targetPaused
-                planMessage = targetPaused ? "已暂停全部新派单。" : "已恢复新派单。"
-                noticeMessage = targetPaused ? "已暂停全部新派单，原有分工保留。" : "已恢复新派单。"
+                planMessage = nil
+                noticeMessage = targetPaused ? nil : "已恢复新派单。"
                 await loadSettings(preserveErrors: true)
                 await refreshState()
             } catch {
@@ -3838,6 +3881,7 @@ final class LegionStore: ObservableObject {
         guard activePlan != nil, editingPick.count == 3 else { return false }
         for idx in 0..<3 {
             let pickedId = editingPick[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+            if idx == 2 && pickedId.isEmpty && activePlan?.desktopLead == true { continue }
             guard !pickedId.isEmpty, let item = planItem(for: pickedId), item.selectable, item.roles.contains(PlanData.roleKeys[idx]) else { return false }
         }
         return true
@@ -3847,9 +3891,8 @@ final class LegionStore: ObservableObject {
         guard activePlan != nil else { return [] }
         var missing: [String] = []
         for idx in 0..<3 {
-            let noCandidates = selectablePlanItems(forRoleIndex: idx).isEmpty
-            let emptyPick = editingPick[idx].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || planItem(for: editingPick[idx]) == nil
-            if noCandidates || emptyPick {
+            if idx == 2 && editingPick[idx].isEmpty && activePlan?.desktopLead == true { continue }
+            if !selectablePlanItems(forRoleIndex: idx).contains(where: { $0.id == editingPick[idx] }) {
                 missing.append(PlanData.roleTitles[idx])
             }
         }
@@ -3963,6 +4006,7 @@ final class LegionStore: ObservableObject {
 
     func applyCurrentPlan() {
         guard !isGloballyPaused, !isPlanBusy, !isQuoteDirty, !latestPlanToken.isEmpty, hasCompletePlanPick else { return }
+        let desktopLead = activePlan?.desktopLead == true
         isApplyingPlan = true
         planError = nil
         planMessage = nil
@@ -3980,7 +4024,7 @@ final class LegionStore: ObservableObject {
                 await loadSettings(preserveErrors: true)
                 await refreshState()
                 let doneMsg = msg.isEmpty ? "分工已验证并启用。" : msg
-                self.planMessage = doneMsg
+                self.planMessage = nil
                 self.noticeMessage = doneMsg
                 self.activePlan = nil
                 self.latestPlanToken = ""
@@ -3988,7 +4032,7 @@ final class LegionStore: ObservableObject {
                 self.isPlanExpanded = false
                 self.isEditingPlan = false
                 self.expandedSetupRoleDrawer = nil
-                self.managerTab = .overview
+                self.managerTab = desktopLead ? .setup : .overview
             } catch {
                 self.planError = error.localizedDescription + " 原分工已保留，请重新扫描或调整建议。"
                 self.latestPlanToken = ""
@@ -6485,7 +6529,7 @@ struct ManagerWindowView: View {
             )
         }
 
-        if store.managerTab != .setup && store.isGloballyPaused {
+        if store.isGloballyPaused {
             HStack(spacing: 12) {
                 Image(systemName: "pause.circle.fill")
                     .font(.system(size: 18))
@@ -6494,7 +6538,7 @@ struct ManagerWindowView: View {
                     Text("新派单已暂停")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(Theme.warnText)
-                    Text("当前已停用全部新派单，原有成员与分工保留。点击右侧按钮可随时恢复。")
+                    Text("已发任务可继续完成。重新打开工坊后仍暂停，点击右侧按钮才会恢复。")
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.warnText.opacity(0.9))
                 }
@@ -6530,7 +6574,7 @@ struct ManagerWindowView: View {
                     Text(
                         store.leadCandidates.isEmpty
                         ? "请先在下方总表中为具备主导能力的成员勾选「主导」并打开「启用」开关，再选定全局主导。"
-                        : "请在悬浮窗或右侧快捷按钮选定一位全局主导（选择主导会新开会话）。"
+                        : "请在右侧或成员管理中选择主导。Codex 默认使用桌面聊天，其他客户端会新开会话。"
                     )
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.warnText.opacity(0.9))
@@ -6539,8 +6583,9 @@ struct ManagerWindowView: View {
                 if !store.leadCandidates.isEmpty {
                     HStack(spacing: 6) {
                         ForEach(store.leadCandidates.prefix(3)) { candidate in
-                            Button("选「\(candidate.name)」为主导") {
-                                store.selectRole(role: "lead", memberId: candidate.id)
+                            let isCodex = store.isCodexMember(candidate)
+                            Button(isCodex ? "选「\(candidate.name)」为桌面主导" : "选「\(candidate.name)」为主导") {
+                                store.selectRole(role: "lead", memberId: candidate.id, leadMode: isCodex ? "desktop" : nil)
                             }
                             .buttonStyle(.plain)
                             .font(.system(size: 12, weight: .semibold))
@@ -6569,7 +6614,7 @@ struct ManagerWindowView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("成员分工总表")
                         .font(.system(size: 21, weight: .bold))
-                    Text("先勾选分工并启用成员，再选一位主导。选择主导会按指定模型新开命令行会话，已有聊天不变。实际型号未核实。")
+                    Text("勾选分工并启用成员，再选主导。Codex 默认使用桌面聊天。需要独立命令行时，点成员名选择。其他客户端仍会新开会话。")
                         .font(.system(size: 13))
                         .foregroundStyle(Theme.textSub)
                 }
@@ -6616,6 +6661,12 @@ struct ManagerWindowView: View {
                 roleChoice("评审成员", field: "review", active: store.state.review, members: store.reviewCandidates)
             }
             Text(reviewerRuleNote).font(.caption).foregroundStyle(Theme.textSub)
+            if store.isCodexMember(store.currentLeadMember) {
+                Text(store.state.leadMode == "desktop"
+                     ? "当前为桌面主导。请在分工配置中接入项目并授权聊天。实际型号未核实。"
+                     : "当前未启用桌面主导。点 Codex 成员名，选择「设为桌面主导」即可切换。")
+                    .font(.caption).foregroundStyle(Theme.textSub)
+            }
         }
         .padding(24)
         .background(
@@ -6644,7 +6695,7 @@ struct ManagerWindowView: View {
             VStack(alignment: .leading, spacing: 8) {
                 onboardingStepRow(num: "1", text: "选择本机工具，或添加兼容接口、Ollama 本地服务。")
                 onboardingStepRow(num: "2", text: "新成员默认停用。勾选主导、执行或评审后，打开右侧的启用开关。")
-                onboardingStepRow(num: "3", text: "在悬浮窗或「全局主导」栏选定主导，再到「任务记录」发一单。")
+                onboardingStepRow(num: "3", text: "在「分工配置」或「全局主导」栏选定主导，再到「任务记录」发一单。")
             }
             .padding(.vertical, 4)
 
@@ -7368,7 +7419,32 @@ struct MemberTableRowView: View {
                     Text(member.name).font(.headline)
                     Text(member.model).font(.caption).textSelection(.enabled)
                     if member.enabled {
-                        if member.roles.contains("lead") {Button("设为主导并打开新会话"){store.memberActionsId="";store.selectRole(role:"lead",memberId:member.id)}}
+                        if member.roles.contains("lead") && member.caps.contains("lead") {
+                            if store.isCodexMember(member) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    FlowLayout(hSpacing: 8, vSpacing: 8) {
+                                        Button("设为桌面主导") {
+                                            store.memberActionsId = ""
+                                            store.selectRole(role: "lead", memberId: member.id, leadMode: "desktop")
+                                        }
+                                        .buttonStyle(WorkshopAction(primary: true))
+                                        Button("用独立命令行主导") {
+                                            store.memberActionsId = ""
+                                            store.selectRole(role: "lead", memberId: member.id, leadMode: "cli")
+                                        }
+                                    }
+                                    Text("桌面主导不打开终端。请另行接入项目、授权聊天。")
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.textSub)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            } else {
+                                Button("设为主导并打开新会话") {
+                                    store.memberActionsId = ""
+                                    store.selectRole(role: "lead", memberId: member.id)
+                                }
+                            }
+                        }
                         if member.roles.contains("work") {
                             PaperSelect(title:"优先期限",selection:$store.selectedTerm,options:[0,1,3,7].map{PaperSelectOption(value:$0,label:$0==0 ? "长期" : "\($0) 天")})
                             HStack{Button("优先执行"){store.memberActionsId="";store.selectRole(role:"prefer",memberId:member.id,days:store.selectedTerm)}; Button("交给它做"){store.memberActionsId="";store.jumpToDispatchForMember(member)}}
@@ -8789,6 +8865,129 @@ struct OverviewTabView: View {
 
 // MARK: - V8 Page 2: 分工配置 · B1 Split Layout (SetupTabContentView)
 
+private struct ChatLinkState: Decodable {
+    var folder: String, message: String, worker: String, code: String
+    var registered: Bool, pending: Bool, verified: Bool, allowed: Bool
+}
+
+@MainActor
+private final class ChatLinkModel: ObservableObject {
+    @Published var selected = ""
+    @Published var link: ChatLinkState?
+    @Published var warning = ""
+    @Published var busy = false
+    @Published var confirm = false
+    @Published var inspected = false
+}
+
+private struct ChatLinkCard: View {
+    @ObservedObject var store: LegionStore
+    @StateObject private var model = ChatLinkModel()
+    private var pending: Bool { model.link?.pending == true }
+    private var folder: String { pending ? model.link?.folder ?? "" : model.selected }
+    private func request(_ op: String) async {
+        guard !model.busy else { return }
+        model.busy = true
+        defer { model.busy = false }
+        var payload: [String:Any] = ["op":op, "folder":folder]
+        if op == "chat_allow" {
+            payload["code"] = model.link?.code
+            payload["worker"] = model.link?.worker
+        }
+        do {
+            let bytes = try await CoreIPC.send(payload)
+            let next = try JSONDecoder().decode(ChatLinkState.self, from: bytes)
+            model.link = next
+            if !next.folder.isEmpty && (model.selected.isEmpty || next.pending) { model.selected = next.folder }
+            if op == "chat_inspect" { model.inspected = true }
+            if op == "chat_off" { model.inspected = false }
+            model.warning = ""
+        } catch {
+            model.warning = error.localizedDescription
+            model.inspected = false
+            if let data = try? await CoreIPC.send(["op":"chat_state"]) {
+                model.link = try? JSONDecoder().decode(ChatLinkState.self, from:data)
+            }
+        }
+    }
+    private func pick() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false; panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false; panel.prompt = "选择项目"
+        guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+        model.selected = path; model.inspected = false
+        Task { await request("chat_inspect") }
+    }
+    var body: some View {
+        VStack(alignment:.leading, spacing:9) {
+            HStack {
+                Label("Codex 聊天接入", systemImage:"bubble.left.and.bubble.right")
+                    .font(.system(size:16,weight:.bold))
+                Spacer()
+                if model.busy { ProgressView().controlSize(.small) }
+            }
+            if !folder.isEmpty {
+                Text(folder).lineLimit(2).truncationMode(.middle).help(folder).textSelection(.enabled)
+            }
+            if store.isCodexMember(store.currentLeadMember) && store.state.leadMode != "desktop" {
+                Text("请在成员管理点 Codex 成员名，选择「设为桌面主导」，再核对聊天。")
+                    .foregroundStyle(Theme.warnText).fixedSize(horizontal:false,vertical:true)
+            }
+            Text("仅写入所选项目的 .codex/config.toml。同项目的聊天、编辑器和命令行可能看见入口。查码只确认连接，派单需单独授权。工坊未验证桌面聊天的实际型号。")
+                .foregroundStyle(Theme.textSub).fixedSize(horizontal:false,vertical:true)
+            if !model.warning.isEmpty {
+                Text(model.warning).foregroundStyle(Theme.errText).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+            } else if let link = model.link {
+                Text(link.message).foregroundStyle(link.verified ? Theme.green : Theme.textMain).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+            }
+            if let v = model.link, v.verified && !store.isGloballyPaused && model.warning.isEmpty {
+                Text("聊天校验码  \(v.code)").font(.system(size:12,weight:.semibold,design:.monospaced)).textSelection(.enabled)
+                if v.worker.isEmpty {
+                    Text("已接通只读查询。要派单，请选择 Codex 桌面主导和可直接执行文字任务的另一位成员，重新查码。")
+                        .fixedSize(horizontal:false,vertical:true)
+                } else if !v.allowed {
+                    Button("允许这条聊天派单…") { model.confirm = true }
+                }
+            }
+            if model.link?.allowed == true && !store.isGloballyPaused && model.warning.isEmpty {
+                Text("已允许派单 · \(model.link?.worker ?? "")").foregroundStyle(Theme.green)
+                Button("取消派单授权") { Task { await request("chat_revoke") } }
+            }
+            HStack(spacing:7) {
+                if pending {
+                    Button("检查连接") { Task { await request("chat_state") } }
+                    Button("断开接入") { Task { await request("chat_off") } }
+                } else {
+                    Button(folder.isEmpty ? "选择项目" : "换项目") { pick() }
+                    if !folder.isEmpty {
+                        if model.inspected || (model.link?.folder == folder && model.warning.isEmpty) {
+                            Button(model.link?.folder == folder ? "恢复接入" : "启用接入") { Task { await request("chat_on") } }.disabled(store.isGloballyPaused)
+                        } else {
+                            Button("重新检查") { Task { await request("chat_inspect") } }
+                        }
+                    }
+                }
+            }
+            if pending && model.link?.verified != true {
+                Text("查完校验码再点检查连接。停用后恢复，原聊天需重新查码。")
+                    .foregroundStyle(Theme.textSub).fixedSize(horizontal:false,vertical:true)
+            }
+        }
+        .font(.system(size:12.5)).foregroundStyle(Theme.textMain)
+        .buttonStyle(.bordered).controlSize(.small).disabled(model.busy || store.isTogglingPause)
+        .padding(15).frame(maxWidth:.infinity,alignment:.leading)
+        .background(RoundedRectangle(cornerRadius:16).fill(Theme.cardBg))
+        .overlay(RoundedRectangle(cornerRadius:16).stroke(Theme.border,lineWidth:1))
+        .task(id:store.state.rev) { await request("chat_state") }
+        .alert("只允许校验码一致的聊天派单？",isPresented:$model.confirm) {
+            Button("取消",role:.cancel) {}
+            Button("允许这条聊天") { Task { await request("chat_allow") } }
+        } message: {
+            Text("请核对聊天校验码 \(model.link?.code ?? "")。这条聊天可把普通文字直接交给 \(model.link?.worker ?? "")，可能消耗额度。暂停、退出、变更分工或断开后需重新授权。")
+        }
+    }
+}
+
 struct SetupTabContentView: View {
     @ObservedObject var store: LegionStore
 
@@ -8925,7 +9124,7 @@ struct SetupTabContentView: View {
                     Text("一键配置")
                         .font(.system(size: 22, weight: .heavy))
                         .foregroundStyle(Theme.textMain)
-                    Text("自动推荐主导、执行和评审三个角色的分工。先看建议，确认后才测试。")
+                    Text("先看分工，确认后才短测。桌面主导可先不设评审。")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Theme.rgb(0x62, 0x4B, 0x2A))
                         .fixedSize(horizontal: false, vertical: true)
@@ -8958,6 +9157,13 @@ struct SetupTabContentView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(store.isPlanBusy)
+                    Button("Codex 桌面主导 + Gemini 执行") {
+                        store.startPlan(mode: "desktop")
+                    }
+                    .buttonStyle(WorkshopAction()).disabled(store.isPlanBusy)
+                    Text("首次找 Gemini，先勾选下方在线名单。此组合不开终端，不改变聊天里的型号。")
+                        .font(.system(size: 11.5)).foregroundStyle(Theme.textSub)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 20)
@@ -8995,6 +9201,8 @@ struct SetupTabContentView: View {
                     .stroke(Theme.heroGoldBorder, lineWidth: 1)
             )
             .shadow(color: Color.black.opacity(0.04), radius: 4, y: 2)
+
+            ChatLinkCard(store: store)
 
             // 2. 手动配置 Sage Card
             Button {
@@ -9457,8 +9665,8 @@ struct SetupTabContentView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(
                     plan.items.isEmpty
-                        ? "尚未检测到可用候选模型，暂无法采用配置。"
-                        : "缺少可用的「\(missingRoles.joined(separator: "、"))」模型，空缺岗位不可采用。"
+                        ? "还没有可用型号，暂时无法采用。"
+                        : "请重新选择「\(missingRoles.joined(separator: "、"))」的可用型号。"
                 )
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.warnText)
@@ -9548,7 +9756,7 @@ struct SetupTabContentView: View {
                     .foregroundStyle(Theme.warnText)
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("风险与费用摘要")
+                    Text(store.hasCompletePlanPick ? "风险与费用摘要" : "下一步怎么做")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(Theme.warnText)
                     Text(plan.summary.isEmpty ? "验证和新会话可能消耗现有账号额度，确认后才会发起短测。" : plan.summary)
@@ -9740,7 +9948,7 @@ struct B1PlanRoleRowView: View {
                             .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(Theme.textMain)
                     } else {
-                        Text("未选定\(roleTitle)模型")
+                        Text(roleIndex == 2 && plan.desktopLead ? "暂不设评审" : "未选定\(roleTitle)模型")
                             .font(.system(size: 15.5, weight: .bold))
                             .foregroundStyle(Theme.warnText)
                     }
@@ -9772,6 +9980,10 @@ struct B1PlanRoleRowView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
+            if roleIndex == 2 && plan.desktopLead && !pickedId.isEmpty {
+                Button("暂不设评审") { store.userDidPickPlanRole(index: 2, newItemId: "") }
+                    .buttonStyle(WorkshopAction()).disabled(store.isPlanBusy)
+            }
             if candidates.isEmpty {
                 Button("＋ 添加成员") {
                     store.openAddSheet()
@@ -11424,7 +11636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("贴在桌面",#selector(desktop),checked: !store.pinPanel)
         menu.addItem(.separator())
         add("立即刷新",#selector(menuRefresh))
-        add("退出 河狸工坊",#selector(quitApp))
+        add("暂停新派单并退出河狸工坊",#selector(quitApp))
     }
     @objc private func toggleFront() {
         if store.temporaryFront { floatingWindow?.returnToDesktop() }
@@ -11486,6 +11698,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         store.start()
+    }
+
+    private var quitting = false
+    private var pauseConfirmedForQuit = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Keep the normal event loop running while the core writes and verifies the pause.
+        if pauseConfirmedForQuit { return .terminateNow }
+        guard !quitting else { return .terminateCancel }
+        quitting = true
+        Task { @MainActor in
+            do {
+                try await store.pauseForQuit()
+                pauseConfirmedForQuit = true
+                sender.terminate(nil)
+            } catch {
+                quitting = false
+                let alert = NSAlert()
+                alert.messageText = "暂停或断开接入未完成，工坊暂未退出"
+                alert.informativeText = "请在分工配置中检查接入状态。已发出的任务可能继续运行。\n" + error.localizedDescription
+                alert.addButton(withTitle: "返回工坊")
+                alert.runModal()
+                showManagerWindow()
+            }
+        }
+        return .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -11562,7 +11800,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         appMenu.addItem(withTitle: "显示悬浮窗", action: #selector(menuShowFloating), keyEquivalent: "l")
         appMenu.addItem(withTitle: "立即刷新状态", action: #selector(menuRefresh), keyEquivalent: "r")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "退出 河狸工坊", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "暂停新派单并退出河狸工坊", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
 
         // Edit Menu (essential for native TextField / SecureField / TextEditor shortcuts)

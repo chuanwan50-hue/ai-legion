@@ -42,7 +42,7 @@ class Team(unittest.TestCase):
             self.addCleanup(p.stop)
         self.assertEqual(do("state")["members"], [])
         self.main = add("gpt-6", "codex")
-        do("select", role="lead", id=self.main)
+        do("select", role="lead", id=self.main, leadMode="cli")
         self.one = add("x/deepseek-v4")
         self.two = add("k/kimi-k3")
         self.s = L.by(do("state"), "members", self.one)["source"]

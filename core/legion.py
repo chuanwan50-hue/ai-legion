@@ -70,6 +70,28 @@ def visible(d, role):
     return [m for m in d["members"] if m["enabled"] and role in m["roles"]]
 
 
+def bind_lead(d, launch=None, codex_sig=""):
+    d.pop("leadLaunch", None)
+    d.pop("leadRead", None)
+    d.pop("codexLeadSig", None)
+    d.pop("leadMode", None)
+    d["leadEpoch"] = d.get("leadEpoch", 0) + 1
+    if launch:
+        d.update(leadLaunch=launch, leadMode="cli")
+    elif codex_sig:
+        d.update(leadMode="desktop", codexLeadSig=codex_sig)
+
+
+def codex_lead_ready(d, member):
+    source = by(d, "sources", member["source"])
+    return (not clients.WIN and source["kind"] == "codex" and not member.get("fault") and quota.remaining(source) != 0
+            and d.get("codexLeadSig") == setup_flow.fingerprint("codex", source["endpoint"]))
+
+
+def desktop_ready(d, member):
+    return d.get("leadMode") == "desktop" and not d.get("leadLaunch") and codex_lead_ready(d, member)
+
+
 def expire(d):
     if d["until"] and d["until"] <= time.time():
         d.update(prefer=d["previous"], previous="", days=0, until=0)
@@ -82,9 +104,7 @@ def expire(d):
         if d[name] and d[name] not in [m["id"] for m in visible(d, role)]:
             d[name] = ""
             if name == "lead":
-                d.pop("leadLaunch", None)
-                d.pop("leadRead", None)
-                d["leadEpoch"] = d.get("leadEpoch", 0) + 1
+                bind_lead(d)
             if name == "prefer":
                 d.update(previous="", days=0, until=0)
     now = time.time()
@@ -311,9 +331,7 @@ def select(d, a):
     if id:
         require(id in [m["id"] for m in visible(d, role)], "请先勾选角色并启用成员")
     if field == "lead":
-        d.pop("leadLaunch", None)
-        d.pop("leadRead", None)
-        d["leadEpoch"] = d.get("leadEpoch", 0) + 1
+        bind_lead(d)
     if field == "prefer":
         n = a.get("days", 0) if id else 0
         require(n in (0, 1, 3, 7), "期限只能是长期、1、3 或 7 天")
@@ -400,6 +418,8 @@ def choose(d, a):
     require(not d.get("paused"), "已暂停全部新派单，请先恢复使用")
     require(d["lead"], "请在悬浮窗选定一位主导后再派单")
     leader = by(d, "members", d["lead"])
+    if d.get("leadMode") == "desktop":
+        require(desktop_ready(d, leader), "桌面主导入口已变化，请重新选择主导")
     kind = a.get("kind", "work")
     require(kind in ("work", "review", "critic", "blind"), "任务类型无效")
     requested = a.get("member") or (d["review"] if kind != "work" else "")
@@ -409,6 +429,8 @@ def choose(d, a):
         and not d.get("smartRoles", {}).get("prefer" if kind == "work" else "review")
     ):
         requested = d["prefer"] if kind == "work" else d["review"]
+        if kind != "work" and d.get("leadMode") == "desktop" and not requested:
+            raise ValueError("尚未配置评审，请先选择合格的评审成员")
         require(requested, "指定成员已失效，请为本单手动选择替补")
     use_member = (
         kind == "work"
@@ -447,7 +469,9 @@ def choose(d, a):
                 and quota.remaining(source) != 0
             )
 
-        require(ready(leader), "主导状态已变化，请先重新验证配置")
+        if d.get("leadMode") != "desktop":
+            require(ready(leader) or (d.get("leadLaunch") and codex_lead_ready(d, leader)),
+                    "主导状态已变化，请先重新验证配置")
         if not any(ready(m) for m in pool):
             alternatives = [
                 m["name"]
@@ -797,6 +821,9 @@ def run(ticket):
             require(workshop.phase(old) in ("已核查", "已终止") and not old.get("replacedBy"),
                     "原单已有补做记录，请查看新单")
             old["replacedBy"] = ticket
+        if t.get("chatGen"):
+            import chat_link
+            chat_link.validate_ticket(sys.modules[__name__], d, t)
         m = choose(d, t)
         s = by(d, "sources", m["source"])
         if t.get("configured"):
@@ -1176,6 +1203,9 @@ def action(a):
                     "leadEpoch": d.get("leadEpoch", 0), "usage": LEAD_HELP}
     if os.getenv("LEGION_LAUNCH") and op not in LEAD_WRITES | {"state", "dispatch", "dispatch_retry"}:
         raise ValueError("主导会话不能自行批准发单、修改设置或结清待核查任务")
+    if op in ("chat_state", "chat_inspect", "chat_on", "chat_off", "chat_allow", "chat_revoke"):
+        import chat_link
+        return chat_link.panel(sys.modules[__name__], a)
     if op in setup_flow.OPS:
         return setup_flow.action(sys.modules[__name__], a)
     if op == "save_reply":
@@ -1307,8 +1337,11 @@ def action(a):
             )
             require(not d.get("batch") and not saved.get("batch"), "请先核查验证状态")
             saved["leadEpoch"] = max(d.get("leadEpoch", 0), saved.get("leadEpoch", 0)) + 1
-            for k in ("leadLaunch", "leadRead", "plan", "scan"):
+            for k in ("leadLaunch", "leadRead", "leadMode", "codexLeadSig", "plan", "scan"):
                 saved.pop(k, None)
+            saved.pop("chatLink", None)
+            if d.get("chatLink"):
+                saved["chatLink"] = dict(d["chatLink"], owner="", proof={})
             saved["paused"] = d["paused"] or saved.get("paused", False)
             saved.update(
                 tickets=[],
@@ -1347,6 +1380,15 @@ def action(a):
             require(not d.get("batch"), "请等待当前验证完成")
             require(m in visible(d, "lead"), "该成员不能主导")
             s = by(d, "sources", m["source"])
+            codex = s["kind"] == "codex" and not clients.WIN
+            mode = a.get("leadMode", "desktop" if codex else "cli")
+            require(mode == "cli" or (codex and mode == "desktop"), "主导方式不适用于该成员")
+            if mode == "desktop":
+                clients.model_option("codex", s["endpoint"], m["model"])
+                require(not m.get("fault") and quota.remaining(s) != 0, "请先核查主导成员状态与额度")
+                update(d, a)
+                d.update(leadMode="desktop", codexLeadSig=setup_flow.fingerprint("codex", s["endpoint"]))
+                return {"requested": m["model"], "verified": False, "leadMode": "desktop"}
             rev = d["rev"]
             routine = s["kind"] == "agy" and d.get("routineOps") is True
         try:
@@ -1357,8 +1399,10 @@ def action(a):
         with store() as d:
             require(rev == d["rev"], "设置刚被修改，请重选")
             update(d, a)
-            d["leadLaunch"] = launch
-            return {"requested": m["model"], "verified": False}
+            d.update(leadLaunch=launch, leadMode="cli")
+            if codex:
+                d["codexLeadSig"] = setup_flow.fingerprint("codex", s["endpoint"])
+            return {"requested": m["model"], "verified": False, "leadMode": "cli"}
     if op == "state":
         tools = clients.scan()
         with store() as d:
@@ -1369,8 +1413,10 @@ def action(a):
                     if k
                     not in (
                         "tickets",
+                        "chatLink",
                         "leadLaunch",
                         "leadRead",
+                        "codexLeadSig",
                         "rules",
                         "plan",
                         "scan",

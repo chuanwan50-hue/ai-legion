@@ -2,7 +2,7 @@
 
 请在干净的工作目录中构建，仅从构建输出目录生成分发包。
 
-## Mac 0.1.8 验包
+## Mac 0.1.10 验包
 
 将 Mac 构建命令末尾加 `--test` 可生成单独标识的测试应用，测试应用和单独运行的命令行入口各有隔离目录。联调时请为两者指定同一个独立的 `LEGION_HOME`，不要指向日常数据。请在非桌面目录验包，使用临时用户目录和模拟工具。测试包不带日常安装脚本。正式构建不加此参数。同名应用不覆盖。Windows 侧栏与系统确认方式仍沿用 0.1.7。
 
@@ -14,6 +14,7 @@
 python3.12 -B -m unittest discover -v -s tests
 ```
 
+- tests/test_desktop_lead.py 以模拟客户端检查桌面主导、命令行切换、两人分工和短测边界。
 - tests/test_team.py 检查角色、优先期限、并发、重复工单、待核查、读写和版本限制。
 - tests/test_integration.py 启动两个独立核心进程，同时进入本地测试服务，核对回执和一次性确认。Windows 测试需要设 LEGION_TEST_CODEX 指向可识别的 codex.exe。测试本身不会打开它。
 - tests/test_providers.py 离线验证接口格式、错误、重定向与凭据库交互。凭据部分为模拟，不触碰个人密钥。
@@ -49,7 +50,7 @@ iconutil -c icns ../out/art/AppIcon.iconset -o ../out/art/AppIcon.icns
 
 ## 配置与规则
 
-共享配置流程在 core/setup_flow.py。core/rules.json 存放公开默认规则与功能说明。两个原生客户端均走版本 1 的本地 JSON 协议。Windows 项目会自动包含 SetupView.cs。构建时从实际发布的依赖文件读取运行包版本，再按版本取许可文本。
+Mac 项目接入在 core/chat_link.py，测试见 tests/test_chat_link.py。共享配置流程在 core/setup_flow.py。core/rules.json 存放公开默认规则与功能说明。两个原生客户端均走版本 1 的本地 JSON 协议。Windows 项目会自动包含 SetupView.cs。构建时从实际发布的依赖文件读取运行包版本，再按版本取许可文本。
 
 tests/test_setup.py 使用隔离用户数据，覆盖草稿、并发确认、停用中断、角色保护、规则和迁移。验证程序包另用随包解释器。若 Mac 编译器在较长的临时路径退出，先在构建工作目录建一个 temp 子目录，再设置 TMPDIR=./temp 运行构建。
 

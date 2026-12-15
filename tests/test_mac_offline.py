@@ -40,8 +40,8 @@ func runAllOfflineTests(fixturesDir: URL, workDir: URL) async throws {
     // 1. Build identity & test isolation checks
     try check(AppBuildIdentity.isTestBuild == true, "Expected LEGION_TEST_BUILD to be enabled")
     try check(AppBuildIdentity.expectedBundleIdentifier == "org.legionopen.desktop.test", "Expected test bundle ID")
-    try check(AppBuildIdentity.expectedShortVersion == "0.1.8", "Version must remain 0.1.8")
-    try check(AppBuildIdentity.expectedBundleVersion == "9", "Build number must remain 9")
+    try check(AppBuildIdentity.expectedShortVersion == "0.1.10", "Version must remain 0.1.10")
+    try check(AppBuildIdentity.expectedBundleVersion == "11", "Build number must remain 11")
 
     let realHome = AppBuildIdentity.realUserHomePath()
     let attemptedRealHomeEnv = ["LEGION_TEST_HOME": realHome]
@@ -632,6 +632,49 @@ func runAllOfflineTests(fixturesDir: URL, workDir: URL) async throws {
         try check(storeRestarted2.isStateQueryBlocked == false, "Successful manual retry must clear state block")
         try check(storeRestarted2.stateError == nil, "Successful manual retry must clear stateError")
     }
+    // Exit must persist the pause before AppKit is allowed to quit.
+    do {
+        let prefs = AppPreferences(fileURL: workDir.appendingPathComponent("pause-test.json"))
+        let store = LegionStore(isSelfCheck: false, prefs: prefs)
+        var seq: [String] = []
+        var mode = "ok"
+        CoreIPC.testTransport = { body, _ in
+            let op = body["op"] as? String ?? ""
+            seq.append(op)
+            if op == "pause" {
+                try check(body["paused"] as? Bool == true, "Exit tried to resume")
+                if mode == "denied" { throw LegionCoreError.permissionDenied("test") }
+                return Data("{}".utf8)
+            }
+            if op == "chat_state" { return Data(#"{"folder":"","message":"","worker":"","code":"","registered":true,"pending":true,"verified":false,"allowed":false}"#.utf8) }
+            if op == "chat_off" { return Data("{}".utf8) }
+            try check(op == "settings", "Unexpected exit action")
+            return Data((mode == "lost" ? "{\"paused\":false}" : "{\"paused\":true}").utf8)
+        }
+        defer { CoreIPC.testTransport = nil }
+        for failure in ["denied", "lost"] {
+            mode = failure
+            var failed = false
+            do { try await store.pauseForQuit() } catch { failed = true }
+            try check(failed && !store.isGloballyPaused && !store.isTogglingPause, "Failed pause must cancel quit")
+        }
+        mode = "ok"; seq.removeAll()
+        store.isTogglingPause = true
+        let waiting = Task { @MainActor in try await store.pauseForQuit() }
+        try await Task.sleep(nanoseconds: 90_000_000)
+        try check(seq.isEmpty, "Exit must wait for manual toggle")
+        store.isTogglingPause = false
+        try await waiting.value
+        try check(seq == ["pause", "settings", "chat_state", "chat_off"] && store.isGloballyPaused, "Pause must be read back")
+        let reopened = LegionStore(isSelfCheck: false, prefs: prefs)
+        await reopened.loadSettings()
+        try check(reopened.isGloballyPaused && seq == ["pause", "settings", "chat_state", "chat_off", "settings"], "Restart must never auto-resume")
+        let data = Data(#"{"items":[{"id":"bad","roles":["lead"],"selectable":false},{"id":"ok","roles":["lead","work","review"],"selectable":true}]}"#.utf8)
+        reopened.activePlan = try JSONDecoder().decode(PlanData.self, from:data)
+        reopened.editingPick = ["bad","ok","ok"]
+        try check(!reopened.hasCompletePlanPick && reopened.missingRoleTitlesInPlan == ["主导"], "Show the unusable role even if another choice exists")
+    }
+
 }
 
 @main
@@ -661,8 +704,8 @@ def _build_fixture_bundle(
     stub_macho: Path,
     *,
     bundle_id: str,
-    short_version: str = "0.1.8",
-    bundle_version: str = "9",
+    short_version: str = "0.1.10",
+    bundle_version: str = "11",
     sign: bool = True,
     tamper_after_sign: bool = False,
     add_escaping_symlink: bool = False,
@@ -770,8 +813,8 @@ class MacOfflineInstallAndIPCTests(unittest.TestCase):
             fixtures / "valid_source.app",
             stub_bin,
             bundle_id="org.legionopen.desktop.test",
-            short_version="0.1.8",
-            bundle_version="9",
+            short_version="0.1.10",
+            bundle_version="11",
         )
         _build_fixture_bundle(
             fixtures / "old_version.app",
@@ -784,30 +827,30 @@ class MacOfflineInstallAndIPCTests(unittest.TestCase):
             fixtures / "prod_identity.app",
             stub_bin,
             bundle_id="org.legionopen.desktop",
-            short_version="0.1.8",
-            bundle_version="9",
+            short_version="0.1.10",
+            bundle_version="11",
         )
         _build_fixture_bundle(
             fixtures / "other_product.app",
             stub_bin,
             bundle_id="com.example.unrelated",
-            short_version="0.1.8",
-            bundle_version="9",
+            short_version="0.1.10",
+            bundle_version="11",
         )
         _build_fixture_bundle(
             fixtures / "tampered_bundle.app",
             stub_bin,
             bundle_id="org.legionopen.desktop.test",
-            short_version="0.1.8",
-            bundle_version="9",
+            short_version="0.1.10",
+            bundle_version="11",
             tamper_after_sign=True,
         )
         _build_fixture_bundle(
             fixtures / "escaping_symlink.app",
             stub_bin,
             bundle_id="org.legionopen.desktop.test",
-            short_version="0.1.8",
-            bundle_version="9",
+            short_version="0.1.10",
+            bundle_version="11",
             sign=False,
             add_escaping_symlink=True,
         )

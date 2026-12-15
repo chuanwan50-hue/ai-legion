@@ -84,7 +84,7 @@ class RegressionTests(unittest.TestCase):
 
         self.assertEqual(do("state")["members"], [])
         self.main = add("gpt-6", "codex")
-        do("select", role="lead", id=self.main)
+        do("select", role="lead", id=self.main, leadMode="cli")
         self.one = add("x/deepseek-v4")
         self.two = add("k/kimi-k3")
         self.three = add("q/qwen-3")

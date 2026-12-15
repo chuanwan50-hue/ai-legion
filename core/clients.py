@@ -287,7 +287,8 @@ def discover(kind, path):
             return [
                 m["slug"]
                 for m in json.loads(p.read_text(encoding="utf8")).get("models", [])
-                if m.get("slug") and m.get("visibility") != "hide"
+                if isinstance(m, dict) and isinstance(m.get("slug"), str)
+                and m["slug"] and m.get("visibility") != "hide"
             ]
     return []
 

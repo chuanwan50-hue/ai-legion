@@ -16,6 +16,7 @@ def core(dest):
     for name in ("rules.json", "model_profiles.json"):
         shutil.copyfile(source / "core" / name, dest / name)
     for key in (
+        "chat_link",
         "setup_flow",
         "workshop",
         "clients",
@@ -53,8 +54,8 @@ def mac():
         CFBundleName="河狸工坊",
         CFBundleDisplayName="河狸工坊测试" if testing else "河狸工坊",
         CFBundleIdentifier="org.legionopen.desktop.test" if testing else "org.legionopen.desktop",
-        CFBundleShortVersionString="0.1.8",
-        CFBundleVersion="9",
+        CFBundleShortVersionString="0.1.10",
+        CFBundleVersion="11",
         CFBundleExecutable="河狸工坊",
         CFBundlePackageType="APPL",
         NSHighResolutionCapable=True,

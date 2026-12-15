@@ -208,7 +208,10 @@ def targets(L, d, online):
             old = existing.get(model, {})
             identity = target_id(k, p, sid, model)
             roles = old.get("roles", list(ROLES if local else ROLES[1:]))
-            label = platform(k, model, title)
+            desktop = k == "codex" and not clients.WIN
+            if desktop:
+                roles = ["lead"] if "lead" in roles else []
+            label = "Codex 桌面" if desktop else platform(k, model, title)
             opened = bool(model in clean and k == "codebuddy")
             selectable = valid and quota.remaining(s) != 0 and bool(roles)
             status = "入口已配置，待验证" if opened else "暂未确认"
@@ -232,7 +235,9 @@ def targets(L, d, online):
                 selectable = False
                 status = "已发现，未开放"
             supported = k in ("codebuddy", "agy", "openai", "ollama", "claude")
-            if not supported:
+            if desktop and selectable and (not old or old["enabled"]):
+                status = "仅桌面主导 · 不短测，实际型号未核实" if not old.get("fault") else "上次失败，请先在成员管理核查"
+            elif not supported and not desktop:
                 status = "仅手动管理 · 无受限短测入口"
             name = old.get("name") or model.rsplit("/", 1)[-1]
             if (
@@ -273,7 +278,7 @@ def targets(L, d, online):
                 detail=info,
                 status=status,
                 roles=roles,
-                selectable=selectable and supported,
+                selectable=selectable and (supported or desktop and not old.get("fault")),
                 kind=k,
                 endpoint=p,
                 sid=sid,
@@ -283,7 +288,14 @@ def targets(L, d, online):
                 listed=opened,
                 auto=recommended,
             )
-    return result, notes
+    empty_reason = ""
+    if not result and sources:
+        empty_reason = "no_models"
+        if not online and any(s["kind"] == "agy" and (s["id"] or trusted_agy(s["endpoint"])) for s in sources):
+            empty_reason = "offline_agy"
+        elif all(s["kind"] == "codex" for s in sources):
+            empty_reason = "manual_codex"
+    return result, notes, empty_reason
 
 
 def trusted_agy(path):
@@ -342,13 +354,13 @@ def rationale(plan):
     if tested:
         basis = PROFILE["scope"] + f"合计 {sum(PROFILE['scores'])}/300。"
     elif any(plan["locked"]):
-        basis = "手动分工已保留。当前选择不引用整组评分。"
+        basis = "已选桌面组合，请核对型号和分工。" if plan.get("desktopPreset") else "手动分工已保留。当前选择不引用整组评分。"
     else:
         basis = "按可用成员和岗位资格推荐，当前组合不引用整组评分。"
     reasons = []
     for i, key in enumerate(ids):
         row = items.get(key)
-        reason = "请补选合格成员"
+        reason = "暂不设评审，不能自动独立复核" if i == 2 and plan["desktopLead"] else "请补选合格成员"
         if row:
             reason = (
                 "手动指定"
@@ -364,6 +376,8 @@ def rationale(plan):
                     )
                 else:
                     reason += " · 未匹配可确认的主力连接"
+            if i == 0 and plan["desktopLead"]:
+                reason = "Codex 桌面主导 · 不新开终端，型号以原聊天为准"
             reason += " · " + row["source"]
         reasons.append(reason)
     return dict(
@@ -378,7 +392,10 @@ def recommend(d, items, a):
     by_member = {x["mid"]: x for x in items.values() if x["mid"]}
     if a.get("mode") == "draft" and d.get("draft"):
         draft = d["draft"]
-        return [v if v in items else "" for v in draft["pick"]], draft["locked"]
+        return [
+            key if key in items and items[key]["selectable"] and role in items[key]["roles"] else ""
+            for key, role in zip(draft["pick"], ROLES)
+        ], draft["locked"]
     locks = [False] * 3
     selected = [""] * 3
     for i, mid in enumerate(active(d)):
@@ -389,13 +406,36 @@ def recommend(d, items, a):
         if locked and not row:
             locks[i] = True
             continue
+        if row and locked and ROLES[i] not in row["roles"]:
+            locks[i] = True
+            continue
         if row and (locked or a.get("mode") == "manual") and ROLES[i] in row["roles"]:
             selected[i] = row["id"]
             locks[i] = locked
+    # A dedicated preview never changes the saved team until adoption.
+    if a.get("mode") == "desktop" and not clients.WIN:
+        for i, kind in enumerate(("codex", "agy")):
+            rows = [x for x in items.values() if x["kind"] == kind and x["selectable"]
+                    and ROLES[i] in x["roles"] and not x["status"].startswith("已停用")
+                    and (i == 0 or x["family"] == "gemini" and x["auto"])]
+            current = by_member.get(active(d)[i])
+            if current in rows:
+                selected[i] = current["id"]
+            elif len({x["endpoint"] for x in rows}) == 1:
+                # Preserve local list order within a single connection.
+                selected[i] = min(rows, key=lambda x: (not x["mid"], i == 1 and "gemini-4-neon" not in x["model"]))["id"]
+            else:
+                selected[i] = ""
+            locks[i] = bool(selected[i])
+        if not selected[0]:
+            selected[2] = ""
+        return selected, locks
     group = profile_group(items)
     if group and not any(selected) and not any(locks):
         selected = group.copy()
     for i in (0, 2, 1):
+        if i == 2 and not selected[i] and items.get(selected[0], {}).get("kind") == "codex":
+            continue
         if selected[i] or locks[i]:
             continue
         candidates = [x for x in items.values() if x["auto"] and ROLES[i] in x["roles"]]
@@ -448,26 +488,48 @@ def describe(d, plan):
             for x in selected
         )
     )
+    plan["desktopLead"] = desktop = bool(not clients.WIN and ids[0] and items[ids[0]]["kind"] == "codex")
     plan["agyLead"] = bool(ids[0] and items[ids[0]]["kind"] == "agy")
     changed = plan["agyLead"] and plan["routineOps"] != d.get("routineOps", False)
     plan["launch"] = bool(
-        ids[0] and (items[ids[0]]["mid"] != d["lead"] or not d.get("leadLaunch") or changed)
+        ids[0] and not desktop and (items[ids[0]]["mid"] != d["lead"] or not d.get("leadLaunch") or changed)
     )
-    plan["tests"] = [x["id"] for x in selected if x["status"] != "可调用"]
-    if not all(ids):
-        summary = "需要本机主导、执行和审稿。请手选缺少的角色，或从成员管理添加工具。"
+    plan["tests"] = [x["id"] for x in selected if x["status"] != "可调用" and x["kind"] != "codex"]
+    if plan.get("desktopPreset") and not ids[0]:
+        summary = "请选择可用的 Codex 桌面主导。若没有型号，请先登录 Codex，或在成员管理添加本机型号后再试。"
+    elif desktop and not ids[1]:
+        summary = "已选 Codex 桌面主导。请补选执行成员。首次使用 Gemini，请登录反重力，勾选「同时查询在线名单」后再选桌面组合，也可在成员管理手动添加。"
+    elif not all(ids[:2] if desktop else ids):
+        if not items and plan.get("emptyReason") == "offline_agy":
+            summary = "发现反重力，尚未读取型号。登录后勾选「同时查询在线名单」再重新扫描，也可在成员管理手动添加。"
+        elif not items and plan.get("emptyReason") == "manual_codex":
+            summary = "已发现 Codex，但未读到本机型号。请先登录 Codex，再到成员管理手动添加型号并启用。"
+        elif not items and plan.get("emptyReason") == "no_models":
+            summary = "未读到可用型号。请在原工具确认登录，检查补充说明中的来源后重新扫描，也可在成员管理手动添加。"
+        elif not items:
+            summary = "未找到可用工具。安装并登录本机工具后重新扫描，或在成员管理手动添加已有工具。"
+        elif all(x["kind"] == "codex" for x in items.values()):
+            summary = "已发现 Codex。可在成员管理手动添加执行成员，再选择主导。"
+        elif not any(x["selectable"] for x in items.values()):
+            summary = "当前名单没有可选型号。请在下方查看型号状态，恢复可用连接后重新扫描。"
+        else:
+            summary = "请为缺少或已失效的岗位重新选择模型，或从成员管理添加工具。"
     elif not all(x["selectable"] for x in selected):
         summary = "原选择当前无法验证，请调整配置或改用成员管理。"
     else:
         warning = ""
-        fam = [items[i]["family"] for i in ids]
-        if fam[2] == "unknown" or fam[2] in fam[:2] or "unknown" in fam[:2]:
+        fam = [items[i]["family"] for i in ids if i]
+        if not ids[2]:
+            warning = "暂不设评审，仅配置主导和执行。没有独立评审，不能自动复核。\n"
+        elif fam[2] == "unknown" or fam[2] in fam[:2] or "unknown" in fam[:2]:
             warning = (
                 "一个模型兼任三职。" if len(selected) == 1 else ""
             ) + "可用，但不推荐。普通自查缺少独立复核，容易漏掉同一种错误。\n"
         launch = (
             "另启动 1 次主导会话，原聊天保留。" if plan["launch"] else "沿用当前主导。"
         )
+        if desktop:
+            launch = "Codex 桌面主导不短测、不开终端，不切换原聊天型号。请另行接入项目并核对校验码，授权这条聊天。"
         summary = f"{warning}{names}。军团最多发起 {len(plan['tests'])} 次短测试。{launch}使用现有账号，可能消耗额度或产生费用，客户端内部用量另计。"
         if any(x["kind"] in clients.TOOLS for x in selected):
             summary += " 账号由客户端选择，换号后请重扫。"
@@ -494,6 +556,7 @@ def describe(d, plan):
                 "basis",
                 "reasons",
                 "policy",
+                "desktopLead",
                 "agyLead",
                 "routineOps",
                 "profile",
@@ -523,6 +586,8 @@ def describe(d, plan):
 
 def valid_choice(plan):
     for i, key in enumerate(plan["pick"]):
+        if i == 2 and not key and plan["desktopLead"]:
+            continue
         row = plan["items"].get(key)
         check(
             row and row["selectable"] and ROLES[i] in row["roles"],
@@ -565,7 +630,7 @@ def ensure_current(d, plan):
 
 
 def apply(L, plan):
-    chosen = [plan["items"][i] for i in plan["pick"]]
+    chosen = [plan["items"][i] for i in plan["pick"] if i]
     unique = {r["id"]: r for r in chosen}
     lead = chosen[0]
     launch = L.uid() if plan["launch"] else None
@@ -647,12 +712,11 @@ def apply(L, plan):
                         session=os.getppid(),
                     )
                 ids[key] = m["id"]
-            if launch:
-                d["leadLaunch"] = launch
-                d["leadEpoch"] = d.get("leadEpoch", 0) + 1
+            if plan["desktopLead"] or launch:
+                L.bind_lead(d, launch, lead["signature"] if plan["desktopLead"] else "")
             if plan["agyLead"]:
                 d["routineOps"] = plan["routineOps"]
-            lead_id, work_id, review_id = [ids[k] for k in plan["pick"]]
+            lead_id, work_id, review_id = [ids[k] if k else "" for k in plan["pick"]]
             if work_id != d["prefer"]:
                 d.update(previous="", until=0, days=0)
             d.update(
@@ -674,9 +738,10 @@ def apply(L, plan):
             d.pop("draft", None)
             d.pop("batch", None)
             invalidate(d)
-        return {
-            "message": f"分工已启用。通过 {len(plan['tests'])} 次短测，实际服务型号以客户端为准。"
-        }
+        message = f"分工已启用。通过 {len(plan['tests'])} 次短测，实际服务型号以客户端为准。"
+        if plan["desktopLead"]:
+            message += "Codex 桌面主导未短测。请在聊天接入处查码并单独授权。"
+        return {"message": message}
     except Exception as e:
         reason = str(e)[:180] if type(e) == ValueError else "连接中断或验证超时"
         with L.store() as d:
@@ -749,7 +814,7 @@ def action(L, a):
             d.pop("plan", None)
             d["scan"] = stamp
             rev = d["rev"]
-        items, notes = targets(L, d, a.get("online") is True)
+        items, notes, empty_reason = targets(L, d, a.get("online") is True)
         picks, locks = recommend(d, items, a)
         with L.store() as d:
             check(
@@ -770,6 +835,8 @@ def action(L, a):
                 pick=picks,
                 locked=locks,
                 notes=notes,
+                emptyReason=empty_reason,
+                desktopPreset=a.get("mode") == "desktop" and not clients.WIN,
             )
             return describe(d, d["plan"])
     with L.store() as d:
@@ -780,18 +847,25 @@ def action(L, a):
             check(type(value) == bool, "启停设置错误")
             if not value and d.get("lockedRoles"):
                 # Keep recovery reachable even if a paused member has been removed.
-                if not all(active(d)):
+                required = active(d)
+                if d.get("codexLeadSig") and not d["review"]:
+                    required = required[:2]
+                if not all(required):
                     d["notice"] = "分工已不完整，请重新配置后派单。"
                     d["paused"] = False
                     invalidate(d)
                     return {}
-                for i, mid in enumerate(active(d)):
+                for i, mid in enumerate(required):
                     check(
                         mid and any(m["id"] == mid for m in L.visible(d, ROLES[i])),
                         "原角色已失效，请先在成员管理修复",
                     )
                     member = L.by(d, "members", mid)
                     s = L.by(d, "sources", member["source"])
+                    if i == 0 and d.get("codexLeadSig"):
+                        if not L.codex_lead_ready(d, member):
+                            d["notice"] = "Codex 主导入口已变化，请重新选择主导。"
+                        continue
                     if (
                         quota.remaining(s) == 0
                         or member.get("fault")
@@ -822,7 +896,7 @@ def action(L, a):
             return {}
         plan = d.get("plan")
         check(
-            plan and "routineOps" in plan and plan["token"] == a.get("token") and plan["rev"] == d["rev"],
+            plan and "desktopLead" in plan and plan["token"] == a.get("token") and plan["rev"] == d["rev"],
             "配置已过期或已使用，请重新预览",
         )
         if op == "quote":
@@ -860,7 +934,9 @@ def action(L, a):
             )
             return {"message": "已保存草稿，未发出测试，原分工不变。"}
         valid_choice(plan)
-        for key in set(plan["pick"]) - set(plan["tests"]):
+        for key in set(plan["pick"]) - set(plan["tests"]) - {""}:
+            if plan["desktopLead"] and key == plan["pick"][0]:
+                continue
             row = plan["items"][key]
             check(
                 reusable(

@@ -229,7 +229,7 @@ class MacNativeConfirmTests(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
 
         self.lead_id = self._add_member("gpt-6", "codex")
-        self._do("select", role="lead", id=self.lead_id)
+        self._do("select", role="lead", id=self.lead_id, leadMode="cli")
         self.w1 = self._add_member("x/deepseek-v4")
         self.w2 = self._add_member("k/kimi-k3")
         self.w3 = self._add_member("q/qwen-3")

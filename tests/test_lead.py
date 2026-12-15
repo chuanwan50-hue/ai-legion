@@ -155,11 +155,11 @@ class Lead(TestCase):
 
     def test_restore_epoch_and_pending_handoff(self):
         snap = do('backup')
-        do('select', role='lead', id=self.main)
+        do('select', role='lead', id=self.main, leadMode='cli')
         before = do('state')['leadEpoch']
         do('restore', id=snap['id'])
         self.assertGreater(do('state')['leadEpoch'], before)
-        do('select', role='lead', id=self.main)
+        do('select', role='lead', id=self.main, leadMode='cli')
         job = fixture.run(fixture.pre('核查'))
         plan = self.plan()
         with self.host():
