@@ -18,3 +18,9 @@ out/
 *.app/
 *.pem
 *.key
+/构建/
+/tests/_test_onboard_runs/
+/验证/iso_*/
+/验证/sandbox/
+/工坊数据/
+/自测数据/
