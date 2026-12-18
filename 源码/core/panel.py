@@ -3,7 +3,7 @@ import os,sys,json,time,datetime,hashlib,copy,re,math
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
-import desktop_link, beaver_view
+import desktop_link, beaver_view, extension_bridge
 import legion as L, clients, setup_flow as flow, rule_view, board, job_view
 KINDS=['codex','agy','claude','codebuddy']
 _MODEL_RE=re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._:/+@-]{0,159}\Z',re.ASCII)
@@ -68,7 +68,11 @@ def read_book(d):
         return dict(index=b,text='',origin='手册不可读，请核对文件大小和格式')
     try: text=src.read_text(encoding='utf-8-sig').strip()
     except (UnicodeError,OSError):text=''
-    return dict(index=b,text=text,origin=('独立文件 · '+src.name if custom else '随包通用正文 · 前八节') if text else '无可读正文')
+    origin='独立文件 · '+src.name if custom else '分享版 1.1.3 · 通用八节'
+    if b==1 and not custom:
+        text+='\n\n'+(HERE/'workshop_notes.md').read_text(encoding='utf-8').strip()
+        origin='完整版 2.3.3 · 通用八节和工坊协作附录（不读取私人工作台）'
+    return dict(index=b,text=text,origin=origin if text else '无可读正文')
 def connection(d):
     from onboarding import status_line
     return status_line(d)
@@ -123,11 +127,18 @@ def state(d,found):
     if draft:
         draft.setdefault('previous',[])
         draft.setdefault('until',0)
-    return dict(quota=quota_view(d),connection=connection(d),offlineDemo=desktop_link.available(),rev=d['rev'],seq=d.get('panelSeq',0),paused=d['paused'],available=list(found),groups=cfg['groups'],
+    return dict(coverage=bool(d.get("coverageHints")),extras=extension_bridge.summary(L.home()),quota=quota_view(d),connection=connection(d),offlineDemo=desktop_link.available(),rev=d['rev'],seq=d.get('panelSeq',0),paused=d['paused'],available=list(found),groups=cfg['groups'],
                 active=active,draft=draft,book=read_book(d),digest=view['sha256'],expiry=d.get('panelExpiry',''),
                 jobs=beaver_view.project(L.home())+desktop_link.jobs(L.home())+job_view.project(d),until=d.get('until',0),updated=datetime.datetime.now().strftime('%H:%M:%S'))
 def process(a):
     op=a.get('op')
+    if op=='coverage':
+        require(type(a.get('enabled')) is bool,'请确认提醒开关')
+        with L.store() as d:
+            d['coverageHints']=a['enabled']
+            if not a['enabled']:d.pop('coveragePlans',None)
+            return dict(enabled=d['coverageHints'])
+    if op=='extras':return extension_bridge.handle(L.home(),a)
     if op in {'onboard','detect','preview','connect','disconnect'}:
         import onboarding
         return onboarding.handle(a)
@@ -191,7 +202,7 @@ def process(a):
                     rev0=d['rev']
                     if t['term'] and t['until']:
                         require(t['until']>time.time()*1000,'草稿中的优先期限已到，请重新选择期限或恢复原偏好')
-                    board.commit(d,preferred,found)
+                    extension_bridge.web_commit(d,preferred,found)
                     if d.get('until') and t['term'] and t['until']:
                         d['until']=min(t['until']/1000,time.time()+board.TERM_DAYS[t['term']]*86400)
                     until_sec=d.get('until',0) or 0

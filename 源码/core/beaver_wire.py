@@ -5,7 +5,6 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import json
-import math
 import os
 import re
 import socket
@@ -15,8 +14,24 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
-DEFAULT_TIMEOUT = 20.0
-MAX_TIMEOUT = 3600.0
+if __package__:
+    from . import wait_policy
+else:
+    try:
+        import wait_policy
+    except ModuleNotFoundError as _exc:
+        if _exc.name != "wait_policy":
+            raise
+        import sys
+        from pathlib import Path
+
+        _core_dir = str(Path(__file__).resolve().parent)
+        if _core_dir not in sys.path:
+            sys.path.insert(0, _core_dir)
+        import wait_policy
+
+DEFAULT_TIMEOUT = wait_policy.DEFAULT_TIMEOUT
+MAX_TIMEOUT = wait_policy.MAX_TIMEOUT
 MAX_REQUEST_BYTES = 1 * 1024 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
@@ -271,7 +286,7 @@ def credential_for(route):
 
 def _validate_inputs(
     route: Any, text: Any, job_id: Any
-) -> tuple[str, str, int, str, str, str, str | None, float]:
+) -> tuple[str, str, int, str, str, str, str | None, wait_policy.WaitPolicy]:
     if not isinstance(route, Mapping):
         raise ValueError("route must be a mapping")
 
@@ -300,18 +315,9 @@ def _validate_inputs(
 
     token = credential_for(route)
 
-    raw_timeout = route.get("timeout")
-    if raw_timeout is None:
-        timeout = DEFAULT_TIMEOUT
-    elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
-        raise ValueError("route timeout must be a positive number")
-    else:
-        try:
-            timeout = float(raw_timeout)
-        except OverflowError:
-            raise WireError("route timeout out of range", "invalid_request", stage="request") from None
-        if not math.isfinite(timeout) or timeout <= 0 or timeout > MAX_TIMEOUT:
-            raise ValueError("route timeout out of range")
+    policy = wait_policy.resolve_policy(
+        route, default_timeout=DEFAULT_TIMEOUT, max_timeout=MAX_TIMEOUT
+    )
 
     if not isinstance(text, str) or not text or not text.strip():
         raise ValueError("text must be a non-empty string")
@@ -326,7 +332,7 @@ def _validate_inputs(
     ):
         raise ValueError("invalid job_id")
 
-    return scheme, host, port, path, model, effort, token, timeout
+    return scheme, host, port, path, model, effort, token, policy
 
 
 def _remaining_timeout(deadline: float) -> float:
@@ -428,12 +434,12 @@ def _read_body(
     resp: http.client.HTTPResponse,
     sock: Any,
     content_length: int | None,
-    deadline: float,
+    tracker: wait_policy.WaitTracker,
 ) -> bytes:
     buf = bytearray()
     limit = content_length if content_length is not None else MAX_RESPONSE_BYTES + 1
     while len(buf) < limit:
-        _set_socket_timeout(sock, deadline)
+        _set_socket_timeout(sock, tracker.deadline)
         to_read = min(_READ_CHUNK_SIZE, limit - len(buf))
         chunk = resp.read1(to_read)
         if not chunk:
@@ -441,6 +447,8 @@ def _read_body(
         buf.extend(chunk)
         if len(buf) > MAX_RESPONSE_BYTES:
             raise WireError("response exceeds size limit", "response_too_large", stage="body")
+        if len(buf) < limit and not (resp.chunked and resp.isclosed()):
+            tracker.record_progress(len(buf), time.monotonic())
 
     if content_length is not None and len(buf) != content_length:
         raise WireError("response body truncated", "response_truncated", stage="body")
@@ -545,7 +553,7 @@ def _parse_response(raw_body: bytes, expected_model: str) -> dict[str, str]:
 def send(route: Mapping[str, Any], text: str, job_id: str) -> dict[str, Any]:
     """Send a single stateless non-streaming user text request and return parsed output."""
     try:
-        scheme, host, port, path, model, effort, token, timeout = _validate_inputs(
+        scheme, host, port, path, model, effort, token, policy = _validate_inputs(
             route, text, job_id
         )
     except WireError:
@@ -580,37 +588,38 @@ def send(route: Mapping[str, Any], text: str, job_id: str) -> dict[str, Any]:
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
 
-    deadline = time.monotonic() + timeout
+    tracker = policy.start(time.monotonic())
+    initial_timeout = policy.base_timeout
     conn: http.client.HTTPConnection | None = None
     resp: http.client.HTTPResponse | None = None
     stage = "connect"
     try:
         if scheme == "http":
-            conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
+            conn = http.client.HTTPConnection(host, port=port, timeout=initial_timeout)
         else:
             context = ssl.create_default_context()
             conn = http.client.HTTPSConnection(
-                host, port=port, timeout=timeout, context=context
+                host, port=port, timeout=initial_timeout, context=context
             )
         conn.connect()
         sock = conn.sock
         stage = "send"
-        _set_socket_timeout(sock, deadline)
+        _set_socket_timeout(sock, tracker.deadline)
         conn.putrequest("POST", path, skip_accept_encoding=True)
         for header_name, header_value in headers.items():
             conn.putheader(header_name, header_value)
         conn.endheaders()
 
         for offset in range(0, len(body_bytes), _SEND_CHUNK_SIZE):
-            _set_socket_timeout(sock, deadline)
+            _set_socket_timeout(sock, tracker.deadline)
             conn.send(body_bytes[offset : offset + _SEND_CHUNK_SIZE])
 
         stage = "response"
-        _set_socket_timeout(sock, deadline)
+        _set_socket_timeout(sock, tracker.deadline)
         resp = conn.getresponse()
         content_length = _validate_response_headers(resp)
         stage = "body"
-        raw_body = _read_body(resp, sock, content_length, deadline)
+        raw_body = _read_body(resp, sock, content_length, tracker)
     except WireError as exc:
         if exc.stage == "unknown":
             raise WireError(
@@ -659,4 +668,7 @@ def send(route: Mapping[str, Any], text: str, job_id: str) -> dict[str, Any]:
     values = resp.headers.get_all("X-RateLimit-Remaining-Requests") or []
     if len(values) == 1 and re.fullmatch(r"[0-9]{1,12}", values[0].strip()):
         result["requests_left"] = int(values[0])
+        limits=resp.headers.get_all("X-RateLimit-Limit-Requests") or []
+        if len(limits)==1 and re.fullmatch(r"[0-9]{1,12}",limits[0].strip()):
+            result["requests_limit"]=int(limits[0])
     return result

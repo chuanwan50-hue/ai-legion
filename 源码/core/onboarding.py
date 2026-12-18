@@ -188,6 +188,13 @@ def scan(d,folder):
     check(base['available'] and not base['installed'],'请先采用分工或核对已有登记')
     _,r,_=_read_and_detect(folder,[m for c in base['members'] for m in c['models']])
     _apply_detect(base,r)
+    import extension_bridge
+    channels=extension_bridge.channel_list(L.home())
+    for item in base['members']:
+        matches=[c for c in channels if c['enabled'] and c['kind']==item['kind'] and set(item['models'])<=set(c['models']) and not c['key_env']]
+        if not item['url'] and len(matches)==1:
+            item.update(url=extension_bridge.endpoint(matches[0]),provider='本机渠道 · '+matches[0]['name'])
+            base['notice']+=' 已带入匹配的免密渠道，请核对后勾选。'
     return base,r
 def prepare(d,form):
     check(type(form) is dict and set(form)=={'rev','config','projects','provider','members','calls','hours','scope','permission','manual'},'接入表单不完整')

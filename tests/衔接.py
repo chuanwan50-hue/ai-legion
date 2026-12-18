@@ -214,7 +214,7 @@ class TestV3Bridge(unittest.TestCase):
         expected_bundled_0 = {
             "index": 0,
             "text": _BUNDLED_BOOK,
-            "origin": "随包通用正文 · 前八节",
+            "origin": "分享版 1.1.3 · 通用八节",
         }
         self.assertEqual(_read_team_body(env_new.legion_home).get("panelBook"), 0)
         self.assertEqual(st["book"], expected_bundled_0)
@@ -227,8 +227,8 @@ class TestV3Bridge(unittest.TestCase):
         self.assertEqual(st1["seq"], seq + 1)
         expected_bundled_1 = {
             "index": 1,
-            "text": _BUNDLED_BOOK,
-            "origin": "随包通用正文 · 前八节",
+            "text": _BUNDLED_BOOK+"\n\n"+(_CORE/"workshop_notes.md").read_text(encoding="utf-8").strip(),
+            "origin": "完整版 2.3.3 · 通用八节和工坊协作附录（不读取私人工作台）",
         }
         self.assertEqual(st1["book"], expected_bundled_1)
         self.assertEqual(self._rpc(env_new, "guide")["handbook"], expected_bundled_1)
@@ -300,7 +300,7 @@ class TestV3Bridge(unittest.TestCase):
                 form = self._make_form(env, rev=st["rev"])
 
                 p1 = self._rpc(env, "preview", form=form)
-                self.assertIn("随包通用正文 · 前八节", p1["summary"])
+                self.assertIn(("分享版 1.1.3 · 通用八节","完整版 2.3.3 · 通用八节和工坊协作附录")[book_index], p1["summary"])
 
                 # 预览后新建独立手册 -> 旧令牌失效且不落盘
                 book_file = env.legion_home / filename

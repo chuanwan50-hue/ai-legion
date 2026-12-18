@@ -11,7 +11,7 @@ export const Beaver = async ({client,directory}) => {
   const project=realpathSync(directory), instance=randomUUID()
   if (!install.projects.includes(project)) return {}
   const invoke = data => new Promise((resolve,reject)=>{
-    const child=spawn(install.python,['-IB','-Xutf8',install.core+'/beaver_live.py',install.home],{cwd:install.home,stdio:['pipe','pipe','ignore'],timeout:120000})
+    const child=spawn(install.python,['-IB','-Xutf8',install.core+'/beaver_live.py',install.home],{cwd:install.home,stdio:['pipe','pipe','ignore'],timeout:data.guide ? 30000 : 5900000})
     let result=''
     child.stdout.setEncoding('utf8').on('data', chunk=>result+=chunk)
     child.stdin.on('error',reject)
@@ -37,7 +37,7 @@ export const Beaver = async ({client,directory}) => {
     'experimental.chat.system.transform': async (i,o)=>{
       if(!turns.has(i.sessionID) || o.system[0]?.startsWith('You are a title generator.'))return
       try {
-        const guide=await invoke({guide:true,model:i.model.providerID+'/'+i.model.id,text:body(turns.get(i.sessionID))})
+        const guide=await invoke({guide:true,sid:i.sessionID,turn:turns.get(i.sessionID).message.id,model:i.model.providerID+'/'+i.model.id,text:body(turns.get(i.sessionID))})
         const policy=JSON.parse(guide)
         const msg=turns.get(i.sessionID)
         if(!policy.guide || !Number.isInteger(policy.rev))throw Error()

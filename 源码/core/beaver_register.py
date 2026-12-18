@@ -68,6 +68,9 @@ def register(home,folder,spec,*,before=None):
             if hasattr(os,'fchmod'):os.fchmod(stream.fileno(),0o600)
             stream.write(raw)
         d['beaverGrant']=dict(g,id=uid,installed=str(f),sha=digest(raw),used=0)
+        if before:
+            import panel, responsibility
+            d['beaverGrant']['bookKey']=responsibility.book_key(panel.read_book(d))
         if before:d['beaverGrant']['teamHash']=digest(json.dumps(d['panelActive'],ensure_ascii=False,sort_keys=True).encode())
     return uid
 def revoke(home,expected=None):

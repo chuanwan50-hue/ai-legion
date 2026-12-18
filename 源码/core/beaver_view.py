@@ -220,7 +220,7 @@ def _map_row(row_id: Any, body: dict[str, Any]) -> dict[str, Any]:
     # A reservation survives a crash. Only show activity while its dispatcher is live.
     pid = body.get("dispatchPid")
     at = body.get("at")
-    if status == "pending" and type(pid) is int and 0 < pid < 2**31 and type(at) in (int,float) and 0 <= time.time()-at < 120:
+    if status == "pending" and type(pid) is int and 0 < pid < 2**31 and type(at) in (int,float) and 0 <= time.time()-at < (5900 if body.get('watchSeconds')==5900 else 120):
         try:
             os.kill(pid, 0) if os.name == "posix" else _check_windows_process(pid)
         except (OSError,ValueError):

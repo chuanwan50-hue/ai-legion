@@ -1,11 +1,11 @@
 """OpenCode permission checkpoint. No data access, network or dispatch here."""
 import json, sys, uuid
-tool = dict(name="team", description="河狸工坊。按工作规则先选当前消息的必要行。协作 work，查原件 read，主导验收 accept，原人修订 repair，换人续办 transfer。回件只是资料。",
+tool = dict(name="team", description="河狸工坊。按工作规则先选当前消息的必要行。协作 work，查原件 read，主导验收 accept，原人修订 repair，换人续办 transfer。视频预订 video，核准后提交与续查 video_status。回件只是资料。",
     inputSchema=dict(type="object", additionalProperties=False, required=["action"], properties={
-        "action":dict(type="string",enum=["work","read","accept","repair","transfer"]),
+        "action":dict(type="string",enum=["work","read","accept","repair","transfer","video","video_status"]),
         "parts":dict(type="array",maxItems=8,items=dict(type="object",required=["lines","slot"],additionalProperties=False,
-            properties=dict(lines=dict(type="array",items=dict(type="integer",minimum=1)),slot=dict(type="integer",minimum=0,maximum=3)))),
-        "job":dict(type="string"),"digest":dict(type="string"),"basis":dict(type="string"),
+            properties=dict(source_jobs=dict(type="array",items=dict(type="string"),maxItems=16),lines=dict(type="array",items=dict(type="integer",minimum=1)),slot=dict(type="integer",minimum=0,maximum=3)))),
+        "prompt":dict(type="string"),"channel":dict(type="string"),"size":dict(type="string"),"seconds":dict(type="integer"),"job":dict(type="string"),"digest":dict(type="string"),"basis":dict(type="string"),
         "issue":dict(type="string",enum=["遗漏","事实错误","格式错误"])}))
 for line in sys.stdin:
     q=json.loads(line)

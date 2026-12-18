@@ -1,12 +1,12 @@
-# 从源码构建 0.1.13
+# 从源码构建 0.1.14
 
 桌面壳在 `源码/mac` 和 `源码/windows`，共用 `源码/panel.html`、`源码/core` 与 `源码/assets`。Mac 的离线实操还用到 `原窗套件`。旧版实现和配套构建脚本可从 [0.1.10 的历史提交](https://github.com/chuanwan50-hue/beaver-workshop/tree/81ced8f01dfc4b56679a0134eee03ebe880eb1ae) 取回。
 
-仓库不存编译好的第三方运行时。下面的构建方法复用同版发布包内的依赖，不复制旧工坊主程序或工坊数据。在新的可写源码目录中操作，避免复用已有构建产物。
+仓库不存编译好的第三方运行时。下面的构建方法复用 0.1.13 发布包内的依赖，不复制旧工坊主程序或工坊数据。在新的可写源码目录中操作，避免复用已有构建产物。
 
 ## Mac
 
-使用 Apple 芯片、Python 3.12 和 Swift 6.4。下载并核对 Mac 包，解压到独立目录。将环境变量指向 app 内的 Resources，须含 runtime/bin/python3.12 和 原窗套件/宿主/bin/opencode（1.19.6）。
+使用 Apple 芯片、Python 3.12 和 Swift 6.4。下载并核对 0.1.13 Mac 包，解压到独立目录。将环境变量指向 app 内的 Resources，须含 runtime/bin/python3.12 和 原窗套件/宿主/bin/opencode（1.19.6）。
 
 ```sh
 export BEAVER_DEPS="/path/to/河狸工坊.app/Contents/Resources"
@@ -19,7 +19,7 @@ codesign --verify --strict --deep 构建/Mac/河狸工坊.app
 
 ## Windows x64
 
-安装 .NET 10 SDK 和 Python 3.12。将同版 Windows 压缩包解开，环境变量指向含 runtime、WebView2 及相关许可的目录。首次构建需能取得工程文件指定的软件包。PowerShell 示例
+安装 .NET 10 SDK 和 Python 3.12。将 0.1.13 Windows 压缩包解开，环境变量指向含 runtime、WebView2 及相关许可的目录。首次构建需能取得工程文件指定的软件包。PowerShell 示例
 
 ```powershell
 $env:BEAVER_WIN_DEPS = "D:\BeaverWorkshop"
@@ -41,3 +41,11 @@ mkdir -p 验证/iso_home 验证/iso_tmp 验证/iso_data
 HOME="$PWD/验证/iso_home" TMPDIR="$PWD/验证/iso_tmp" LEGION_HOME="$PWD/验证/iso_data" python3.12 -B 验证/test_beaver_diag.py
 python3.12 -B 验证/test_credential_ref.py
 ```
+
+新增回归可在同一隔离环境中逐项运行。构建所用页面为已内联的 源码/panel.html，扩展片段在 BEAVER_EXTRAS 标记之后。
+
+    python3.12 -B 验证/test_cross_turn.py
+    python3.12 -B 验证/test_wait_policy.py
+    python3.12 -B 验证/test_channel_book.py
+    python3.12 -B 验证/test_video_jobs.py
+    python3.12 -B 验证/test_native_hosts.py
