@@ -201,10 +201,10 @@ class TestV3Bridge(unittest.TestCase):
         return st, jb, st["connection"]
 
     # ------------------------------------------------------------------
-    # 1. 新库分享版随包、旧库缺 panelBook 保持独用、三种选择保存后 guide 回读
+    # 1. 新库分享版随包、旧库缺 panelBook 保持独用、两种选择保存后 guide 回读
     # ------------------------------------------------------------------
 
-    def test_1_handbook_defaults_and_three_choices_roundtrip(self) -> None:
+    def test_1_handbook_defaults_and_two_choices_roundtrip(self) -> None:
         self.assertTrue(_BUNDLED_BOOK, "随包 core/handbook.md 不应为空")
 
         # 新库：默认 panelBook=0（分享版）且无独立文件时读取随包通用正文
@@ -220,34 +220,15 @@ class TestV3Bridge(unittest.TestCase):
         self.assertEqual(st["book"], expected_bundled_0)
         self.assertEqual(gd["handbook"], expected_bundled_0)
 
-        # 三种选择（1 / 2 / 0）依次保存后通过 guide 回读，同时核对独立文件优先与过期版本拒绝
+        # 仅保留公开分享版和独用；停用编号不准写入。
         rev, seq = st["rev"], st["seq"]
-        st1 = self._rpc(env_new, "book", rev=rev, seq=seq, index=1)
-        self.assertGreater(st1["rev"], rev)
-        self.assertEqual(st1["seq"], seq + 1)
-        expected_bundled_1 = {
-            "index": 1,
-            "text": _BUNDLED_BOOK+"\n\n"+(_CORE/"workshop_notes.md").read_text(encoding="utf-8").strip(),
-            "origin": "完整版 2.3.3 · 通用八节和工坊协作附录（不读取私人工作台）",
-        }
-        self.assertEqual(st1["book"], expected_bundled_1)
-        self.assertEqual(self._rpc(env_new, "guide")["handbook"], expected_bundled_1)
-
-        custom_full = "# 独立完整版\n完整版自定义内容-FULL"
-        (env_new.legion_home / "完整版.md").write_text(custom_full + "\n", encoding="utf-8")
-        gd1_custom = self._rpc(env_new, "guide")
-        self.assertEqual(
-            gd1_custom["handbook"],
-            {"index": 1, "text": custom_full, "origin": "独立文件 · 完整版.md"},
-        )
-
-        # 使用过期 rev/seq 保存必须失败且不改写 panelBook
         with self.assertRaises(ValueError):
-            self._rpc(env_new, "book", rev=rev, seq=seq, index=2)
-        self.assertEqual(_read_team_body(env_new.legion_home).get("panelBook"), 1)
-
-        st2 = self._rpc(env_new, "book", rev=st1["rev"], seq=st1["seq"], index=2)
-        self.assertGreater(st2["rev"], st1["rev"])
+            self._rpc(env_new, "book", rev=rev, seq=seq, index=1)
+        self.assertEqual(_read_team_body(env_new.legion_home).get("panelBook"), 0)
+        st2 = self._rpc(env_new, "book", rev=rev, seq=seq, index=2)
+        self.assertGreater(st2["rev"], rev)
+        with self.assertRaises(ValueError):
+            self._rpc(env_new, "book", rev=rev, seq=seq, index=0)
         expected_solo = {"index": 2, "text": "", "origin": "仅工坊规则"}
         self.assertEqual(st2["book"], expected_solo)
         self.assertEqual(self._rpc(env_new, "guide")["handbook"], expected_solo)
@@ -291,7 +272,7 @@ class TestV3Bridge(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_2_handbook_change_invalidates_token_and_loads_custom_text(self) -> None:
-        for book_index, filename in ((0, "分享版.md"), (1, "完整版.md")):
+        for book_index, filename in ((0, "分享版.md"),):
             with self.subTest(book_index=book_index, filename=filename):
                 env = self._new_env(f"book_tok_{book_index}")
                 st = self._rpc(env, "state")
@@ -300,7 +281,7 @@ class TestV3Bridge(unittest.TestCase):
                 form = self._make_form(env, rev=st["rev"])
 
                 p1 = self._rpc(env, "preview", form=form)
-                self.assertIn(("分享版 1.1.3 · 通用八节","完整版 2.3.3 · 通用八节和工坊协作附录")[book_index], p1["summary"])
+                self.assertIn("分享版 1.1.3 · 通用八节", p1["summary"])
 
                 # 预览后新建独立手册 -> 旧令牌失效且不落盘
                 book_file = env.legion_home / filename

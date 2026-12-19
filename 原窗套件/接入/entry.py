@@ -4,8 +4,9 @@ from native import digest, require, parse
 import coordination as C
 HERE=Path(__file__).resolve().parent
 def excerpt():
-    s=(HERE/'通用主规则-全面版.md').read_text()
-    body=s[s.index('## 1.'):].split('\n---\n')[0].strip()
+    path=HERE.parent/'源码/core/handbook.md'
+    if not path.is_file():path=HERE.parents[1]/'源码/core/handbook.md'
+    body=path.read_text(encoding='utf-8').strip()
     require(digest(body)==parse((HERE/'联动.json').read_text())['body'],'手册来源与已核版本不符')
     parts=body.split('\n\n## ')
     return '\n'.join([parts[0].splitlines()[1],parts[1].splitlines()[-1],parts[3].splitlines()[1],parts[4].splitlines()[1]])

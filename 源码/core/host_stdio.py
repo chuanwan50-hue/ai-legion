@@ -75,7 +75,7 @@ class Server:
     def __init__(self, home: Path, host: str, grant: str, project: str) -> None:
         self.home = NH.verify_home(home, require_db=True)
         check(host in NH.NATIVE_SUPPORTED, "不支持的宿主客户端")
-        check(NH._GRANT_ID_RE.fullmatch(grant) is not None, "登记标识格式无效")
+        check(NH._GRANT_ID_RE.fullmatch(grant) is not None and grant.startswith(f"nh-{host}-"), "登记标识与宿主不符")
         proj_path = Path(project)
         identity(proj_path)
         self.host = host
@@ -102,6 +102,8 @@ class Server:
         check(name == HC.MCP_TOOL_NAME, "未知工具名称")
         raw_args = params.get("arguments")
         clean_args = HC.validate_args({} if raw_args is None else raw_args)
+        if clean_args["action"] in ("bot_discuss", "bot_read"):
+            check(self.host in NH.CHAT_LEADS, "该宿主尚未接入 Bot 讨论")
 
         if self.host in HC.GATE_HOSTS:
             nonce = HC.issue_gate(self.home, self.host, self.grant, self.project, clean_args, self.instance)
@@ -109,8 +111,10 @@ class Server:
 
         if self.host == "codex":
             ctx = HC.resolve_codex(self.home, self.grant, self.project, params, clean_args)
-        else:
+        elif self.host == "codebuddy":
             ctx = HC.resolve_codebuddy(self.home, self.grant, self.project, params, req_id, self.instance, clean_args)
+        else:
+            raise ValueError("不支持的宿主客户端")
 
         result = HC.dispatch_verified(self.home, self.grant, self.instance, ctx, clean_args)
         text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, separators=(",", ":"))

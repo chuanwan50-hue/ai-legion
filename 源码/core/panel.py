@@ -58,7 +58,8 @@ def checked(t):
 def read_book(d):
     b=d.get('panelBook',2)
     if b==2:return dict(index=b,text='',origin='仅工坊规则' if 'panelBook' in d else '旧库沿用工坊独用，可在此选择手册')
-    src=L.home()/('分享版.md' if b==0 else '完整版.md')
+    if b!=0:return dict(index=2,text='',origin='原手册选项已停用，请重新选择协作方式')
+    src=L.home()/'分享版.md'
     if src.is_symlink():return dict(index=b,text='',origin='未加载手册，文件不能是链接')
     custom=src.exists()
     if not custom:src=HERE/'handbook.md'
@@ -69,9 +70,6 @@ def read_book(d):
     try: text=src.read_text(encoding='utf-8-sig').strip()
     except (UnicodeError,OSError):text=''
     origin='独立文件 · '+src.name if custom else '分享版 1.1.3 · 通用八节'
-    if b==1 and not custom:
-        text+='\n\n'+(HERE/'workshop_notes.md').read_text(encoding='utf-8').strip()
-        origin='完整版 2.3.3 · 通用八节和工坊协作附录（不读取私人工作台）'
     return dict(index=b,text=text,origin=origin if text else '无可读正文')
 def connection(d):
     from onboarding import status_line
@@ -132,6 +130,10 @@ def state(d,found):
                 jobs=beaver_view.project(L.home())+desktop_link.jobs(L.home())+job_view.project(d),until=d.get('until',0),updated=datetime.datetime.now().strftime('%H:%M:%S'))
 def process(a):
     op=a.get('op')
+    if op=='bot':
+        import bot_session
+        with L.store(with_db=True) as (d,db):
+            return bot_session.panel(d,db,a)
     if op=='coverage':
         require(type(a.get('enabled')) is bool,'请确认提醒开关')
         with L.store() as d:
@@ -180,7 +182,7 @@ def process(a):
         with L.store() as d:
             require((a.get('rev'),a.get('seq'))==(d['rev'],d.get('panelSeq',0)),'配置已在别处更新。请先刷新，未覆盖原数据。')
             if op=='book':
-                b=a.get('index');require(type(b)==int and b in (0,1,2))
+                b=a.get('index');require(type(b)==int and b in (0,2))
                 if b!=d.get('panelBook'):
                     d['panelBook']=b;flow.invalidate(d,rules_only=True)
             elif op=='expiry':

@@ -749,7 +749,7 @@ class TestNativeHosts(unittest.TestCase):
             self.assertEqual(len(tl), 1)
             self.assertEqual(tl[0]["name"], "team")
             actions = tl[0]["inputSchema"]["properties"]["action"]["enum"]
-            self.assertEqual(actions, ["guide", "work", "read", "accept", "repair", "transfer", "video", "video_status"])
+            self.assertEqual(actions, ["guide", "work", "bot_discuss", "bot_read", "read", "accept", "repair", "transfer", "video", "video_status"])
             self.assertIs(tl[0]["inputSchema"]["additionalProperties"], False)
             self.assertEqual(mcp.request(4, "resources/list")["result"], {"resources": []})
             self.assertEqual(mcp.request(5, "prompts/list")["result"], {"prompts": []})
@@ -1031,6 +1031,48 @@ class TestNativeHosts(unittest.TestCase):
                 sid_hk = "019c1234-5678-7abc-8def-000000000004"
                 sb.run_hook("codex", gid, {"hook_event_name": "UserPromptSubmit", "session_id": sid_hk, "turn_id": "ht-1", "prompt": "可发：钩子消息", "cwd": str(sb.project)})
                 self.assertFalse(mcp.call_tool(10, "team", {"action": "guide"}, _meta("c9", tid="ht-1", s=sid_hk))["result"]["isError"])
+
+    def test_codex_same_turn_question_reply_is_bound_to_beaver_choice(self) -> None:
+        sb = Sandbox("codex_same_turn_question")
+        sid = "019c1234-5678-7abc-8def-0123456789ac"
+        rollout = sb.codex_home / "sessions" / "2026" / "12" / "18" / f"rollout-2026-12-18T08-10-00-{sid}.jsonl"
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+        answer = "让当前 Codex 对话进入 BOT 模式"
+        reply = "<send_user_message_question_reply>\n" + json.dumps(
+            [{"questionItemId": "q1", "question": "选择", "answer": answer}], ensure_ascii=False
+        ) + "\n</send_user_message_question_reply>"
+        records = [
+            {"type": "session_meta", "payload": {"id": sid, "cwd": str(sb.project), "source": "cli"}},
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-choice"}},
+            {"type": "turn_context", "payload": {"turn_id": "turn-choice", "cwd": str(sb.project), "model": "gpt-5.4"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "打开BOT模式。"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": reply}},
+        ]
+        rollout.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
+        got = HC._read_codex_turn_text(
+            rollout,
+            sid,
+            "turn-choice",
+            "call-choice",
+            "gpt-5.4",
+            str(sb.project),
+            {"action": "guide"},
+        )
+        self.assertEqual(got, answer)
+
+        bad = reply.replace(answer, "打开另一个机器人")
+        records[-1]["payload"]["message"] = bad
+        rollout.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            HC._read_codex_turn_text(
+                rollout,
+                sid,
+                "turn-choice",
+                "call-choice-2",
+                "gpt-5.4",
+                str(sb.project),
+                {"action": "guide"},
+            )
 
     def test_qwen_gate_and_three_hooks(self) -> None:
         with LoopbackLLM() as llm:

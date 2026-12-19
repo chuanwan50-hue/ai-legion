@@ -81,17 +81,8 @@ def handle(home,request):
         return video_jobs.panel(home,a)
     require(section=='hosts','未知接入类型')
     import native_hosts
-    ids=a.pop('channel_ids',[])
     if a['cmd'] in ('preview','connect'):
         a['manual']=True
-        with L.store() as d:
-            team=d.get('panelActive')
-            require(team and not d['paused'],'请先采用分工并恢复新单')
-            a['connections']=assigned(home,team,ids)
-    result=native_hosts.panel(home,a)
-    if a['cmd']=='connect':
-        with L.store() as d:
-            grant=d['nativeGrants'][a['client']]
-            require(grant['id']==result['token'],'登记已变，请核对')
-            grant['channel_ids']=ids
-    return result
+        # Bind the selected channel IDs and their routes in the grant transaction.
+        a.setdefault('channel_ids',[])
+    return native_hosts.panel(home,a)

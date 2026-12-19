@@ -6,11 +6,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/download/v0.1.14/Beaver-Workshop-0.1.14-Mac.zip"><img src="docs/home/mac.png" height="40" alt="下载 Mac 版 0.1.14"></a>&nbsp;&nbsp;
-  <a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/download/v0.1.14/Beaver-Workshop-0.1.14-Windows-x64.zip"><img src="docs/home/windows.png" height="40" alt="下载 Windows 版 0.1.14"></a>
+  <a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/download/v0.1.15/Beaver-Workshop-0.1.15-Mac.zip"><img src="docs/home/mac.png" height="40" alt="下载 Mac 版 0.1.15"></a>&nbsp;&nbsp;
+  <a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/download/v0.1.15/Beaver-Workshop-0.1.15-Windows-x64.zip"><img src="docs/home/windows.png" height="40" alt="下载 Windows 版 0.1.15"></a>
 </p>
 
-<p align="center">0.1.14　·　<a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/tag/v0.1.14">版本说明和校验值</a>　·　<a href="GUIDE.md">使用指南</a>　·　<a href="BUILD.md">源码构建</a></p>
+<p align="center">0.1.15　·　<a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/tag/v0.1.15">版本说明和校验值</a>　·　<a href="GUIDE.md">使用指南</a>　·　<a href="BUILD.md">源码构建</a></p>
 
 ## 让几个 AI 在同一个聊天里分工
 
@@ -24,14 +24,21 @@
 
 - **Mac** 适用 Apple 芯片和 macOS 14 以上。完整解压到独立可写文件夹，打开“河狸工坊”。应用仅本机签名，未公证。可先点概览中的“原聊天离线实操”，用模拟角色体验派单、核对和查原答。
 - **Windows** 适用 Windows 10 / 11 x64，需 WebView2。完整解压到独立目录，打开 BeaverWorkshop.exe。已交叉编译并完成静态核对，尚未通过 Windows 真机验收。可先运行“Windows本机自检.cmd”。
-- **从旧版升级** 请保留旧程序和数据，解压到新文件夹。旧版接入不会自动迁移。需要继续使用上版流程时，可从[历史版本](https://github.com/chuanwan50-hue/beaver-workshop/releases/tag/v0.1.13)下载。
+- **从旧版升级** 请保留旧程序和数据，解压到新文件夹。旧版接入不会自动迁移。需要继续使用上版流程时，可从[历史版本](https://github.com/chuanwan50-hue/beaver-workshop/releases/tag/v0.1.14)下载。
 
-## 0.1.14 新增功能
+## 0.1.15 新增 Bot 讨论
+
+- Codex 和 Claude Code 可分别在已登记的原聊天里带队，无需来回切换全局主导。
+- 在原聊天说“打开河狸工坊 Bot”，按聊天短码勾选搭档。鼠标移到侧栏双河狸上看摘要，点击固定。按需、点名、全员都只在该聊天的名单里选人。
+- 可在原聊天追问原答。说“关闭河狸工坊 Bot”后，下一轮恢复普通分工。选人不发消息，实际请求按你登记的渠道和授权执行。
+- 两端已做模拟聊天和本机回环验证。真实客户端能否使用，取决于接入配置和能否提供当前会话证据。
+
+## 其他功能
 
 - 在成员管理里查询兼容服务的型号、选择帮手来源、查看接口余量。启用渠道后仍须采用分工并登记原聊天。
 - 原聊天支持 OpenCode 插件，另提供 [Codex、CodeBuddy、千问和 Claude Code 接入说明](docs/多端接入.md)。四个新适配器通过了模拟协议测试，实际可用性取决于客户端提供的会话信息。反重力目前可识别和配置成员。
 - 跨轮评审核对原稿和作者，长任务按进展延长等待。视频支持兼容接口，按单批准后回原聊天取片。
-- 搭配[河狸手册](https://github.com/chuanwan50-hue/beaver-handbook)可选通用规则或协作附录，工坊也可单独使用。
+- 搭配[河狸手册](https://github.com/chuanwan50-hue/beaver-handbook)分享版可用通用八节，工坊也可单独使用。
 
 真实接口可能产生费用，请先看清预览中的权限、次数和期限。需要严格审核的内容建议保留本人最终确认。
 

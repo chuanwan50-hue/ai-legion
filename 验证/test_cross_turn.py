@@ -17,7 +17,7 @@ class Conversation(unittest.TestCase):
         t=make_team(agy_enabled=True)
         conns={k:dict(family=fam,source=k,models=onboarding.slots(t,i),remaining=None,allow_unknown=True,limit=1,url='https://example.invalid/v1/chat/completions') for i,(k,fam) in enumerate([('codex','gpt'),('agy','gemini')])}
         self.g=dict(id='trial',expires=time.time()+500,installed=str(f),sha=reg.digest(f.read_bytes()),projects={str(home):dict(identity=reg.identity(home),scope='marked',handoff=False)},lead=dict(kind='codebuddy',family='deepseek',provider='fixture',model='deepseek-v4'),allow_rules=True,flags=t['flags'],manual=True,connections=conns,used=0,calls=5,old='none')
-        self.d=dict(rev=1,beaverGrant=self.g,panelActive=t,paused=False,panelBook=1)
+        self.d=dict(rev=1,beaverGrant=self.g,panelActive=t,paused=False,panelBook=0)
         self.db=sqlite3.connect(':memory:');self.addCleanup(self.db.close)
         self.x=dict(grant='trial',project=str(home),model='fixture/deepseek-v4',sid='alpha',rev=1,instance='fixture',turn='a',cid='call',text='可发：写一份书市文案',args=dict(action='work',parts=[dict(slot=0,lines=[1])]))
     def run_step(self):
@@ -49,8 +49,8 @@ class Conversation(unittest.TestCase):
     def test_changed_book(self):
         self.g['bookKey']=responsibility.book_key(panel.read_book(self.d))
         self.x['guide']=True
-        self.assertIn('和工坊一起用',json.loads(self.run_step())['guide'])
-        (L.home()/'完整版.md').write_text('修改后的手册')
+        self.assertIn('先弄清要做什么',json.loads(self.run_step())['guide'])
+        (L.home()/'分享版.md').write_text('修改后的手册')
         with self.assertRaisesRegex(ValueError,'手册来源'):self.run_step()
     def test_advisory_is_optional_and_private(self):
         msg='请找一位帮手核对术语'

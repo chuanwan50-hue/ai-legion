@@ -50,6 +50,7 @@ internal sealed class MainForm : Form
     private readonly string _dataDir;
     private readonly string _webViewDir;
     private readonly string _panelHtmlPath;
+    private readonly string _botQuickHtmlPath;
     private readonly string _pythonPath;
     private readonly string _panelPyPath;
 
@@ -83,6 +84,11 @@ internal sealed class MainForm : Form
     private int _running;
     private string? _pendingAction;
     private WorkshopSnapshot _snapshot = new();
+    private Task<CoreWebView2Environment>? _webViewEnvTask;
+    private BotQuickForm? _botQuick;
+    private readonly List<string> _pendingBotCommands = [];
+    private bool _pendingBotSync;
+    private string? _lastBotStateJson;
 
     public MainForm()
     {
@@ -90,6 +96,7 @@ internal sealed class MainForm : Form
         _dataDir = Path.GetFullPath(Path.Combine(_baseDir, "工坊数据"));
         _webViewDir = Path.Combine(_dataDir, "WebView");
         _panelHtmlPath = Path.Combine(_baseDir, "panel.html");
+        _botQuickHtmlPath = Path.Combine(_baseDir, "bot-quick.html");
         _pythonPath = Path.GetFullPath(Path.Combine(_baseDir, "runtime", "python.exe"));
         _panelPyPath = Path.GetFullPath(Path.Combine(_baseDir, "core", "panel.py"));
 
@@ -154,6 +161,21 @@ internal sealed class MainForm : Form
         {
             if (!_exiting && !IsDisposed) UpdateTrayMenu();
         };
+        _bar.ConfigureBotQuick(() =>
+        {
+            if (_botQuick is null || _botQuick.IsDisposed)
+            {
+                _botQuick = new BotQuickForm(
+                    _bar,
+                    _botQuickHtmlPath,
+                    GetWebViewEnvironmentAsync,
+                    HandleBotQuickCommand,
+                    RequestBotSync);
+                if (_lastBotStateJson is string cached)
+                    _botQuick.CacheBotState(cached);
+            }
+            return _botQuick;
+        });
 
         UpdateStatusUi();
     }
@@ -198,6 +220,7 @@ internal sealed class MainForm : Form
             _queue.Writer.TryComplete();
             try { _cts.Cancel(); } catch { }
             KillActiveProcess();
+            if (_botQuick is { IsDisposed: false }) _botQuick.Dispose();
             if (!_bar.IsDisposed) _bar.Dispose();
             try { _tray.Visible = false; _tray.Dispose(); } catch { }
             _trayMenu.Dispose();
@@ -208,14 +231,22 @@ internal sealed class MainForm : Form
         base.Dispose(disposing);
     }
 
+    private Task<CoreWebView2Environment> GetWebViewEnvironmentAsync()
+    {
+        if (_webViewEnvTask is null || _webViewEnvTask.IsFaulted || _webViewEnvTask.IsCanceled)
+        {
+            Directory.CreateDirectory(_dataDir);
+            Directory.CreateDirectory(_webViewDir);
+            _webViewEnvTask = CoreWebView2Environment.CreateAsync(null, _webViewDir, new CoreWebView2EnvironmentOptions());
+        }
+        return _webViewEnvTask;
+    }
+
     private async Task InitWebViewAsync()
     {
         try
         {
-            Directory.CreateDirectory(_dataDir);
-            Directory.CreateDirectory(_webViewDir);
-
-            var env = await CoreWebView2Environment.CreateAsync(null, _webViewDir, new CoreWebView2EnvironmentOptions());
+            var env = await GetWebViewEnvironmentAsync();
             if (_exiting || IsDisposed || _webView.IsDisposed) return;
 
             await _webView.EnsureCoreWebView2Async(env);
@@ -250,7 +281,11 @@ internal sealed class MainForm : Form
             core.NavigationCompleted += (_, e) =>
             {
                 if (e.IsSuccess && !_webFailed)
+                {
                     _navReady = true;
+                    if (!_webReady && _pendingBotSync)
+                        _ = ExecuteBotCommandScriptAsync(BotProtocol.SerializeCommand(new BotQuickCommand("sync", null)));
+                }
                 else if (!_navReady && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
                     _webFailed = true;
             };
@@ -352,10 +387,23 @@ internal sealed class MainForm : Form
                     _pendingAction = null;
                     DispatchAction(pending, false);
                 }
+                FlushPendingBotCommands();
                 break;
             case "status":
                 _snapshot.Loaded = true;
                 UpdateStatusFromJson(root);
+                break;
+            case "botState":
+                if (BotProtocol.TryExtractBotStateJson(root, out string? stateJson, out bool? botEnabled) && stateJson is not null)
+                {
+                    _lastBotStateJson = stateJson;
+                    if (!_bar.IsDisposed) _bar.SetBotEnabled(botEnabled);
+                    _botQuick?.DeliverBotState(stateJson);
+                }
+                break;
+            case "botQuick":
+                if (!_exiting && !IsDisposed && !_bar.IsDisposed)
+                    _bar.OpenBotQuick();
                 break;
         }
     }
@@ -459,8 +507,121 @@ internal sealed class MainForm : Form
 
     private void RequestQuit()
     {
-        if (!_bar.IsDisposed) _bar.DismissPeek();
+        if (!_bar.IsDisposed)
+        {
+            _bar.DismissPeek();
+            _bar.DismissBotQuick();
+        }
         DispatchAction("quit", showMain: true);
+    }
+
+    private void HandleBotQuickCommand(BotQuickCommand cmd)
+    {
+        if (_exiting || IsDisposed) return;
+
+        switch (cmd.Action)
+        {
+            case "pin":
+                if (cmd.Value == "1") _botQuick?.SetPinned(true);
+                else if (cmd.Value == "0") _botQuick?.SetPinned(false);
+                return;
+            case "close":
+                if (!_bar.IsDisposed) _bar.DismissBotQuick();
+                return;
+            case "panel":
+                if (!_bar.IsDisposed) _bar.DismissBotQuick();
+                DispatchAction("bot", showMain: true);
+                return;
+            case "sync":
+                RequestBotSync();
+                return;
+            case "chat":
+            case "toggle":
+            case "mode":
+            case "target":
+                DispatchBotCommand(cmd);
+                return;
+            case "save":
+            case "off":
+                DispatchBotCommand(cmd);
+                if (_botQuick is { IsDisposed: false, IsPinned: false } && !_bar.IsDisposed)
+                    _bar.DismissBotQuick();
+                return;
+        }
+    }
+
+    private void RequestBotSync()
+    {
+        if (_exiting || IsDisposed) return;
+        if (!_webReady)
+            _pendingBotSync = true;
+        if ((_webReady || _navReady) && !_webFailed && !_webView.IsDisposed && _webView.CoreWebView2 is not null)
+            _ = ExecuteBotCommandScriptAsync(BotProtocol.SerializeCommand(new BotQuickCommand("sync", null)));
+    }
+
+    private void DispatchBotCommand(BotQuickCommand cmd) => _ = DispatchBotCommandAsync(cmd);
+
+    private async Task DispatchBotCommandAsync(BotQuickCommand cmd)
+    {
+        if (_exiting || IsDisposed || _webFailed) return;
+        string cmdJson = BotProtocol.SerializeCommand(cmd);
+
+        if ((!_webReady && !_navReady) || _webView.IsDisposed || _webView.CoreWebView2 is null)
+        {
+            EnqueuePendingBotCommand(cmdJson);
+            return;
+        }
+
+        bool ran = await ExecuteBotCommandScriptAsync(cmdJson);
+        if (!ran && !_webReady)
+            EnqueuePendingBotCommand(cmdJson);
+    }
+
+    private void EnqueuePendingBotCommand(string cmdJson)
+    {
+        if (_pendingBotCommands.Count >= 32)
+            _pendingBotCommands.RemoveAt(0);
+        _pendingBotCommands.Add(cmdJson);
+    }
+
+    private void FlushPendingBotCommands() => _ = FlushPendingBotCommandsAsync();
+
+    private async Task FlushPendingBotCommandsAsync()
+    {
+        if (_exiting || IsDisposed || _webFailed || _webView.IsDisposed || _webView.CoreWebView2 is null) return;
+
+        if (_pendingBotCommands.Count > 0)
+        {
+            string[] queued = _pendingBotCommands.ToArray();
+            _pendingBotCommands.Clear();
+            foreach (string cmdJson in queued)
+            {
+                if (_exiting || IsDisposed) return;
+                await ExecuteBotCommandScriptAsync(cmdJson);
+            }
+        }
+
+        if (_pendingBotSync || (_botQuick is { IsDisposed: false, Visible: true }))
+        {
+            _pendingBotSync = false;
+            await ExecuteBotCommandScriptAsync(BotProtocol.SerializeCommand(new BotQuickCommand("sync", null)));
+        }
+    }
+
+    private async Task<bool> ExecuteBotCommandScriptAsync(string commandJson)
+    {
+        if (_exiting || IsDisposed || _webFailed || _webView.IsDisposed || _webView.CoreWebView2 is null)
+            return false;
+        try
+        {
+            string script = BotProtocol.BuildBotCommandScript(commandJson);
+            string res = await _webView.CoreWebView2.ExecuteScriptAsync(script);
+            return res == "true";
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void DispatchAction(string action, bool showMain) => _ = DispatchActionAsync(action, showMain);
@@ -515,7 +676,11 @@ internal sealed class MainForm : Form
         }
         if (_exiting || _exitPending) return;
         _exitPending = true;
-        if (!_bar.IsDisposed) _bar.DismissPeek();
+        if (!_bar.IsDisposed)
+        {
+            _bar.DismissPeek();
+            _bar.DismissBotQuick();
+        }
 
         if (IsPauseConfirmedOnExit())
         {
@@ -878,14 +1043,14 @@ internal sealed class MainForm : Form
     private static string BuildError(long id, string error) =>
         JsonSerializer.Serialize(new { id, ok = false, data = (object?)null, error });
 
-    private static bool IsAllowedNavUri(string? uri) =>
+    internal static bool IsAllowedNavUri(string? uri) =>
         string.Equals(uri, "about:blank", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(uri, "about:srcdoc", StringComparison.OrdinalIgnoreCase) ||
         (uri is not null && (
             uri.StartsWith("about:blank#", StringComparison.OrdinalIgnoreCase) ||
             uri.StartsWith("about:blank?", StringComparison.OrdinalIgnoreCase)));
 
-    private static bool IsAllowedResourceUri(string? uri) =>
+    internal static bool IsAllowedResourceUri(string? uri) =>
         uri is not null && (
             uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase) ||
             uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
@@ -941,6 +1106,7 @@ internal static class NativeMethods
     internal const int WmMouseActivate = 0x0021;
     internal const int MaNoActivate = 3;
     internal const int WmWindowPosChanging = 0x0046;
+    internal const uint GwOwner = 4;
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -952,6 +1118,19 @@ internal static class NativeMethods
         int cx,
         int cy,
         uint uFlags);
+
+    [DllImport("user32.dll")]
+    internal static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    internal static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
 
     // WINDOWPOS: hwnd, hwndInsertAfter (各 IntPtr.Size), x, y, cx, cy (各 4B), flags (4B)
     internal static void ForceWindowPosBottom(IntPtr lParam)
@@ -1151,6 +1330,7 @@ internal sealed class FloatingBarForm : Form
 {
     private const int SlotCount = 7; // 0:Brand 1:Lead 2:Work 3:Review 4:Tasks 5:Quota 6:Settings
     private const int GripIndex = -2;
+    private const int BotIndex = -3;
     private const double IdleOpacity = 0.52;
 
     private readonly Action<string, bool> _onAction;
@@ -1159,6 +1339,7 @@ internal sealed class FloatingBarForm : Form
     private readonly Bitmap? _imgLead;
     private readonly Bitmap? _imgWork;
     private readonly Bitmap? _imgReview;
+    private readonly Bitmap? _imgBot;
     private readonly ToolTip _tip;
     private readonly Rectangle[] _slots = new Rectangle[SlotCount];
     private readonly PeekForm _peek;
@@ -1172,6 +1353,7 @@ internal sealed class FloatingBarForm : Form
     private int _barFontDpi;
 
     private Rectangle _gripRect;
+    private Rectangle _botRect;
     private Rectangle _sepRect;
     private int _cornerRadius = 27;
     private double _targetOpacity = 1.0;
@@ -1189,6 +1371,9 @@ internal sealed class FloatingBarForm : Form
     private PeekSlot? _activeSlot;
     private PeekSlot? _pinnedSlot;
     private WorkshopSnapshot _snapshot = new();
+    private Func<BotQuickForm>? _botQuickFactory;
+    private BotQuickForm? _botQuick;
+    private bool? _botEnabled;
 
     public DockEdge CurrentEdge { get; private set; } = DockEdge.Right;
     public bool CompactMode { get; private set; } = true;
@@ -1199,6 +1384,8 @@ internal sealed class FloatingBarForm : Form
     private bool IsHorizontal => CurrentEdge is DockEdge.Top or DockEdge.Bottom;
     private bool IsDesktopPinned => !AlwaysOnTop && !TemporarilyFront;
     private bool EffectiveTopMost => AlwaysOnTop || TemporarilyFront;
+    private bool IsBotQuickVisible => _botQuick is { IsDisposed: false, Visible: true };
+    private bool IsBotQuickPinned => _botQuick is { IsDisposed: false, IsPinned: true };
 
     public FloatingBarForm(string baseDir, Action<string, bool> onAction, Action onLayerChanged)
     {
@@ -1208,6 +1395,7 @@ internal sealed class FloatingBarForm : Form
         _imgLead = LoadBitmap(Path.Combine(baseDir, "Lead.png"));
         _imgWork = LoadBitmap(Path.Combine(baseDir, "Work.png"));
         _imgReview = LoadBitmap(Path.Combine(baseDir, "Review.png"));
+        _imgBot = LoadBitmap(Path.Combine(baseDir, "Bot.png"));
 
         Text = "河狸工坊";
         FormBorderStyle = FormBorderStyle.None;
@@ -1231,7 +1419,7 @@ internal sealed class FloatingBarForm : Form
         {
             _fadeTimer.Stop();
             if (DimWhenIdle && Visible && !_dragging && !_mouseInside && _hoverIndex == -1
-                && _activeSlot is null && _pinnedSlot is null && !_peek.Visible)
+                && _activeSlot is null && _pinnedSlot is null && !_peek.Visible && !IsBotQuickVisible)
             {
                 AnimateOpacityTo(IdleOpacity);
             }
@@ -1335,7 +1523,7 @@ internal sealed class FloatingBarForm : Form
             || _snapshot.RunningCount != next.RunningCount
             || _snapshot.PendingCount != next.PendingCount;
         _snapshot = next;
-        if (_hoverIndex == GripIndex || _hoverIndex >= 0) _tip.SetToolTip(this, GetSlotLabel(_hoverIndex));
+        if (IsInteractiveIndex(_hoverIndex)) _tip.SetToolTip(this, GetSlotLabel(_hoverIndex));
         if (_activeSlot is PeekSlot slot && _peek.Visible)
         {
             OpenPeek(slot, _pinnedSlot == slot, activateIfPinned: false);
@@ -1429,6 +1617,7 @@ internal sealed class FloatingBarForm : Form
                 NativeMethods.SwpNoMove | NativeMethods.SwpNoSize | NativeMethods.SwpNoActivate);
         }
         if (!_peek.IsDisposed) _peek.TopMost = top;
+        RepositionBotQuick();
     }
 
     public void DockTo(DockEdge edge)
@@ -1450,6 +1639,7 @@ internal sealed class FloatingBarForm : Form
 
         if (_activeSlot is PeekSlot slot && _peek.Visible)
             OpenPeek(slot, _pinnedSlot == slot, activateIfPinned: false);
+        RepositionBotQuick();
     }
 
     public bool ContainsScreenPoint(Point pt) =>
@@ -1497,17 +1687,91 @@ internal sealed class FloatingBarForm : Form
         ScheduleFadeIfIdle();
     }
 
+    public void ConfigureBotQuick(Func<BotQuickForm> factory) => _botQuickFactory = factory;
+
+    public void SetBotEnabled(bool? enabled)
+    {
+        if (enabled is null || _botEnabled == enabled) return;
+        _botEnabled = enabled;
+        if (_hoverIndex == BotIndex) _tip.SetToolTip(this, GetSlotLabel(BotIndex));
+        Invalidate();
+    }
+
+    public void OpenBotQuick(bool pinned = true)
+    {
+        if (IsDisposed || _allowExit || _botQuickFactory is null) return;
+        DismissPeek();
+        RestoreOpacity();
+        if (_botQuick is null || _botQuick.IsDisposed)
+            _botQuick = _botQuickFactory();
+        if (_botQuick.IsDisposed) return;
+
+        _botQuick.SetPinned(pinned);
+        _botQuick.ShowPopover(CurrentEdge, EffectiveTopMost, GetBotAnchorScreen(), Bounds, GetCurrentWorkingArea(), DeviceDpi);
+        Invalidate();
+    }
+
+    public void ToggleBotQuick()
+    {
+        if (IsBotQuickVisible && IsBotQuickPinned) DismissBotQuick();
+        else OpenBotQuick();
+    }
+
+    public void DismissBotQuick()
+    {
+        if (_botQuick is { IsDisposed: false, Visible: true })
+            _botQuick.HidePopover();
+        else OnBotQuickHidden();
+    }
+
+    internal void OnBotQuickHidden()
+    {
+        if (IsDisposed) return;
+        Invalidate();
+        ScheduleFadeIfIdle();
+    }
+
+    internal bool IsPointOnBot(Point screenPt) =>
+        Visible && IsHandleCreated && _botRect.Contains(PointToClient(screenPt));
+
+    private Rectangle GetBotAnchorScreen()
+    {
+        if (Visible && IsHandleCreated && !_botRect.IsEmpty)
+            return RectangleToScreen(_botRect);
+        if (!_botRect.IsEmpty)
+            return new Rectangle(Left + _botRect.X, Top + _botRect.Y, _botRect.Width, _botRect.Height);
+        return Bounds;
+    }
+
+    internal void RepositionBotQuick()
+    {
+        if (!IsBotQuickVisible || _botQuick is null || IsDisposed) return;
+        _botQuick.UpdatePlacement(CurrentEdge, EffectiveTopMost, GetBotAnchorScreen(), Bounds, GetCurrentWorkingArea(), DeviceDpi);
+    }
+
     public bool HandleEscape()
     {
-        if (_activeSlot is null && _pinnedSlot is null && !_peek.Visible) return false;
-        DismissPeek();
-        return true;
+        bool handled = false;
+        if (_activeSlot is not null || _pinnedSlot is not null || _peek.Visible)
+        {
+            DismissPeek();
+            handled = true;
+        }
+        if (IsBotQuickVisible)
+        {
+            DismissBotQuick();
+            handled = true;
+        }
+        return handled;
     }
 
     public void AllowExitAndClose()
     {
         _allowExit = true;
         DismissPeek();
+        if (_botQuick is { IsDisposed: false })
+            _botQuick.AllowExitAndClose();
+        _botQuick = null;
         if (IsDisposed) return;
         if (IsHandleCreated) Close();
         else Dispose();
@@ -1520,7 +1784,10 @@ internal sealed class FloatingBarForm : Form
         {
             _fadeTimer.Stop();
             _animTimer.Stop();
+            _mouseInside = false;
+            SetHover(-1);
             DismissPeek();
+            DismissBotQuick();
             if (TemporarilyFront && !AlwaysOnTop)
             {
                 TemporarilyFront = false;
@@ -1601,10 +1868,12 @@ internal sealed class FloatingBarForm : Form
                 _dragging = true;
                 SetHover(-1);
                 DismissPeek();
+                if (IsBotQuickVisible && !IsBotQuickPinned) DismissBotQuick();
             }
             if (_dragging)
             {
                 Location = new Point(_downLocation.X + dx, _downLocation.Y + dy);
+                RepositionBotQuick();
                 return;
             }
         }
@@ -1623,8 +1892,14 @@ internal sealed class FloatingBarForm : Form
         Capture = false;
 
         if (wasDragging) SnapToNearestEdge();
-        else if (downIdx == GripIndex && HitTest(e.Location) == GripIndex) SetCompactMode(!CompactMode);
+        else if (downIdx == GripIndex && HitTest(e.Location) == GripIndex)
+        {
+            if (IsBotQuickVisible && !IsBotQuickPinned) DismissBotQuick();
+            SetCompactMode(!CompactMode);
+        }
+        else if (downIdx == BotIndex && HitTest(e.Location) == BotIndex) ToggleBotQuick();
         else if (downIdx >= 0 && downIdx == HitTest(e.Location)) ActivateSlot(downIdx);
+        else if (IsBotQuickVisible && !IsBotQuickPinned) DismissBotQuick();
         ScheduleFadeIfIdle();
     }
 
@@ -1637,6 +1912,7 @@ internal sealed class FloatingBarForm : Form
         _dragging = false;
         _downIndex = -1;
         if (wasDragging) SnapToNearestEdge();
+        else if (IsBotQuickVisible && !IsBotQuickPinned) DismissBotQuick();
         ScheduleFadeIfIdle();
     }
 
@@ -1762,35 +2038,10 @@ internal sealed class FloatingBarForm : Form
                 string fb = i == 1 ? "L" : i == 2 ? "W" : "R";
                 Color bc = lit ? Palette.CoinLitBorder : Palette.CoinBorder;
                 float bw = lit ? 2.4f : 1f;
-
-                if (CompactMode)
-                {
-                    DrawCircularAvatar(g, img, r, fb, bc, bw);
-                }
-                else
-                {
-                    FillRounded(g, r, S(12), (hovered || lit) ? Palette.UtilHover : Palette.ChipSoft);
-                    if (lit)
-                    {
-                        using var rp = RoundRect(new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f), S(12));
-                        using var pen = new Pen(Color.FromArgb(140, Palette.CoinLitBorder), 1f);
-                        g.DrawPath(pen, rp);
-                    }
-                    int coin = Math.Min(S(32), r.Height - S(6));
-                    var cRect = new Rectangle(r.X + S(4), r.Y + (r.Height - coin) / 2, coin, coin);
-                    DrawCircularAvatar(g, img, cRect, fb, bc, bw);
-
-                    int tx = cRect.Right + S(7);
-                    float tw = Math.Max(S(16), r.Right - tx - S(6));
-                    float innerH = Math.Max(S(20), r.Height - S(6));
-                    string roleTitle = idx == 0 ? "主导" : idx == 1 ? "执行" : "评审";
-                    string tag = _snapshot.Loaded ? _snapshot.RoleTags[idx] : "读取中";
-                    string who = _snapshot.Loaded ? _snapshot.RoleNames[idx] : "待读取";
-                    using var mb = new SolidBrush(Palette.CreamMuted);
-                    using var cb = new SolidBrush(Palette.Cream);
-                    g.DrawString($"{roleTitle} · {tag}", _fontBarSmall, mb, new RectangleF(tx, r.Y + S(3), tw, innerH * 0.45f), sfNear);
-                    g.DrawString(who, _fontBarBold, cb, new RectangleF(tx, r.Y + S(3) + innerH * 0.43f, tw, innerH * 0.57f), sfNear);
-                }
+                string roleTitle = idx == 0 ? "主导" : idx == 1 ? "执行" : "评审";
+                string tag = _snapshot.Loaded ? _snapshot.RoleTags[idx] : "读取中";
+                string who = _snapshot.Loaded ? _snapshot.RoleNames[idx] : "待读取";
+                DrawCoinSlot(g, r, img, fb, $"{roleTitle} · {tag}", who, hovered, lit, bc, bw, sfNear);
             }
             else
             {
@@ -1844,6 +2095,46 @@ internal sealed class FloatingBarForm : Form
                 }
             }
         }
+
+        if (!_botRect.IsEmpty)
+        {
+            bool botLit = IsBotQuickVisible;
+            bool botHovered = _hoverIndex == BotIndex;
+            bool botOn = _botEnabled == true;
+            Color botBc = botLit ? Palette.CoinLitBorder : (botOn ? Palette.DotRunning : Palette.CoinBorder);
+            float botBw = botLit ? 2.4f : (botOn ? 1.8f : 1f);
+            string botTop = expandedVert ? "Bot 模式" : "Bot";
+            string botBottom = _botEnabled is true ? "已开启" : _botEnabled is false ? "已关闭" : "快捷开关";
+            DrawCoinSlot(g, _botRect, _imgBot, "B", botTop, botBottom, botHovered, botLit, botBc, botBw, sfNear);
+        }
+    }
+
+    private void DrawCoinSlot(Graphics g, Rectangle r, Bitmap? img, string fallback, string topText, string bottomText, bool hovered, bool lit, Color borderColor, float borderWidth, StringFormat sfNear)
+    {
+        if (CompactMode)
+        {
+            DrawCircularAvatar(g, img, r, fallback, borderColor, borderWidth);
+            return;
+        }
+
+        FillRounded(g, r, S(12), (hovered || lit) ? Palette.UtilHover : Palette.ChipSoft);
+        if (lit)
+        {
+            using var rp = RoundRect(new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f), S(12));
+            using var pen = new Pen(Color.FromArgb(140, Palette.CoinLitBorder), 1f);
+            g.DrawPath(pen, rp);
+        }
+        int coin = Math.Min(S(32), r.Height - S(6));
+        var cRect = new Rectangle(r.X + S(4), r.Y + (r.Height - coin) / 2, coin, coin);
+        DrawCircularAvatar(g, img, cRect, fallback, borderColor, borderWidth);
+
+        int tx = cRect.Right + S(7);
+        float tw = Math.Max(S(16), r.Right - tx - S(6));
+        float innerH = Math.Max(S(20), r.Height - S(6));
+        using var mb = new SolidBrush(Palette.CreamMuted);
+        using var cb = new SolidBrush(Palette.Cream);
+        g.DrawString(topText, _fontBarSmall, mb, new RectangleF(tx, r.Y + S(3), tw, innerH * 0.45f), sfNear);
+        g.DrawString(bottomText, _fontBarBold, cb, new RectangleF(tx, r.Y + S(3) + innerH * 0.43f, tw, innerH * 0.57f), sfNear);
     }
 
     protected override void Dispose(bool disposing)
@@ -1854,6 +2145,7 @@ internal sealed class FloatingBarForm : Form
             _fadeTimer.Dispose();
             _animTimer.Dispose();
             _closeTimer.Dispose();
+            if (_botQuick is { IsDisposed: false }) _botQuick.AllowExitAndClose();
             if (!_peek.IsDisposed) _peek.Dispose();
             _tip.Dispose();
             _fontBarBold.Dispose();
@@ -1863,6 +2155,7 @@ internal sealed class FloatingBarForm : Form
             _imgLead?.Dispose();
             _imgWork?.Dispose();
             _imgReview?.Dispose();
+            _imgBot?.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -1872,9 +2165,9 @@ internal sealed class FloatingBarForm : Form
         if (CompactMode)
         {
             int thickness = S(54);
-            int main = S(310);
             int grip = S(17), brand = S(28), coin = S(34), sep = Math.Max(1, S(1)), util = S(30), gap = S(6), sepGap = S(7);
-            int content = grip + gap + brand + gap + 3 * coin + 2 * gap + sepGap + sep + sepGap + 3 * util + 2 * gap;
+            int content = grip + gap + brand + gap + 4 * coin + 3 * gap + sepGap + sep + sepGap + 3 * util + 2 * gap;
+            int main = Math.Max(S(350), content + S(8));
             ClientSize = IsHorizontal ? new Size(main, thickness) : new Size(thickness, main);
             _cornerRadius = S(27);
 
@@ -1891,7 +2184,8 @@ internal sealed class FloatingBarForm : Form
             _slots[0] = Place(brand, brand, gap);
             _slots[1] = Place(coin, coin, gap);
             _slots[2] = Place(coin, coin, gap);
-            _slots[3] = Place(coin, coin, sepGap);
+            _slots[3] = Place(coin, coin, gap);
+            _botRect = Place(coin, coin, sepGap);
             _sepRect = Place(sep, S(22), sepGap);
             _slots[4] = Place(util, util, gap);
             _slots[5] = Place(util, util, gap);
@@ -1905,14 +2199,14 @@ internal sealed class FloatingBarForm : Form
             int gripH = S(17), brandH = S(30), roleH = S(36), sepH = Math.Max(1, S(1)), utilH = S(30);
             int gap = S(5), brandGap = S(7), sepGap = S(7), utilGap = S(4);
             int maxH = Math.Max(S(240), area.Height - S(20));
-            int CalcH() => padY * 2 + gripH + gap + brandH + brandGap + 3 * roleH + 2 * gap + sepGap * 2 + sepH + 3 * utilH + 2 * utilGap;
-            int totalH = Math.Max(S(310), CalcH());
+            int CalcH() => padY * 2 + gripH + gap + brandH + brandGap + 4 * roleH + 3 * gap + sepGap * 2 + sepH + 3 * utilH + 2 * utilGap;
+            int totalH = Math.Max(S(350), CalcH());
             if (totalH > maxH)
             {
                 int excess = totalH - maxH;
-                int shrinkRole = Math.Min(S(8), (excess + 5) / 6);
+                int shrinkRole = Math.Min(S(8), (excess + 6) / 7);
                 roleH -= shrinkRole;
-                excess -= shrinkRole * 3;
+                excess -= shrinkRole * 4;
                 if (excess > 0) utilH -= Math.Min(S(6), (excess + 2) / 3);
                 totalH = CalcH();
             }
@@ -1925,7 +2219,8 @@ internal sealed class FloatingBarForm : Form
             _slots[0] = new Rectangle(padX, y, innerW, brandH); y += brandH + brandGap;
             _slots[1] = new Rectangle(padX, y, innerW, roleH); y += roleH + gap;
             _slots[2] = new Rectangle(padX, y, innerW, roleH); y += roleH + gap;
-            _slots[3] = new Rectangle(padX, y, innerW, roleH); y += roleH + sepGap;
+            _slots[3] = new Rectangle(padX, y, innerW, roleH); y += roleH + gap;
+            _botRect = new Rectangle(padX, y, innerW, roleH); y += roleH + sepGap;
             _sepRect = new Rectangle(padX + S(2), y, innerW - S(4), sepH); y += sepH + sepGap;
             _slots[4] = new Rectangle(padX, y, innerW, utilH); y += utilH + utilGap;
             _slots[5] = new Rectangle(padX, y, innerW, utilH); y += utilH + utilGap;
@@ -1937,10 +2232,11 @@ internal sealed class FloatingBarForm : Form
             int height = S(54);
             int padX = S(12), padY = S(8), innerH = height - padY * 2;
             int gripW = S(22), brandW = S(32), sepW = Math.Max(1, S(1)), utilW = S(34), gap = S(6), sepGap = S(8);
-            int fixedW = padX * 2 + gripW + gap + brandW + S(8) + 2 * gap + sepGap * 2 + sepW + 3 * utilW + 2 * gap;
-            int maxTotalW = Math.Min(S(468), Math.Max(S(420), area.Width - S(20)));
-            int roleW = Clamp((maxTotalW - fixedW) / 3, S(56), S(90));
-            ClientSize = new Size(maxTotalW, height);
+            int fixedW = padX * 2 + gripW + gap + brandW + S(8) + 3 * gap + sepGap * 2 + sepW + 3 * utilW + 2 * gap;
+            int minTotalW = fixedW + 4 * S(56);
+            int maxTotalW = Math.Min(S(552), Math.Max(minTotalW, area.Width - S(20)));
+            int roleW = Clamp((maxTotalW - fixedW) / 4, S(56), S(90));
+            ClientSize = new Size(fixedW + 4 * roleW, height);
             _cornerRadius = S(20);
 
             int x = padX;
@@ -1948,7 +2244,8 @@ internal sealed class FloatingBarForm : Form
             _slots[0] = new Rectangle(x, (height - brandW) / 2, brandW, brandW); x += brandW + S(8);
             _slots[1] = new Rectangle(x, padY, roleW, innerH); x += roleW + gap;
             _slots[2] = new Rectangle(x, padY, roleW, innerH); x += roleW + gap;
-            _slots[3] = new Rectangle(x, padY, roleW, innerH); x += roleW + sepGap;
+            _slots[3] = new Rectangle(x, padY, roleW, innerH); x += roleW + gap;
+            _botRect = new Rectangle(x, padY, roleW, innerH); x += roleW + sepGap;
             _sepRect = new Rectangle(x, padY + S(6), sepW, innerH - S(12)); x += sepW + sepGap;
             int utilH = S(34);
             _slots[4] = new Rectangle(x, (height - utilH) / 2, utilW, utilH); x += utilW + gap;
@@ -1983,9 +2280,12 @@ internal sealed class FloatingBarForm : Form
         DockTo(edge);
     }
 
+    private static bool IsInteractiveIndex(int idx) => idx == GripIndex || idx == BotIndex || idx >= 0;
+
     private int HitTest(Point pt)
     {
         if (_gripRect.Contains(pt)) return GripIndex;
+        if (!_botRect.IsEmpty && _botRect.Contains(pt)) return BotIndex;
         for (int i = 0; i < SlotCount; i++)
             if (_slots[i].Contains(pt)) return i;
         return -1;
@@ -2017,21 +2317,24 @@ internal sealed class FloatingBarForm : Form
     {
         if (_hoverIndex == idx) return;
         _hoverIndex = idx;
-        bool interactive = idx == GripIndex || idx >= 0;
+        bool interactive = IsInteractiveIndex(idx);
         _tip.SetToolTip(this, interactive ? GetSlotLabel(idx) : "");
         Cursor = interactive ? Cursors.Hand : Cursors.SizeAll;
         Invalidate();
 
         if (!_dragging && Visible)
         {
-            if (SlotToPeek(idx) is PeekSlot slot) HoverSlot(slot);
+            if (idx == BotIndex && _pinnedSlot is null && !IsBotQuickVisible)
+                OpenBotQuick(pinned: false);
+            else if (SlotToPeek(idx) is PeekSlot slot) HoverSlot(slot);
             else if (interactive) SchedulePeekClose();
         }
     }
 
     private void HoverSlot(PeekSlot slot)
     {
-        if (_dragging || !Visible) return;
+        if (_dragging || !Visible || IsBotQuickPinned) return;
+        if (IsBotQuickVisible) DismissBotQuick();
         _closeTimer.Stop();
         RestoreOpacity();
         if (_pinnedSlot is not null && _pinnedSlot != slot) return;
@@ -2044,6 +2347,7 @@ internal sealed class FloatingBarForm : Form
         if (!Visible) return;
         _closeTimer.Stop();
         RestoreOpacity();
+        DismissBotQuick();
         if (_pinnedSlot == slot)
         {
             DismissPeek();
@@ -2093,7 +2397,7 @@ internal sealed class FloatingBarForm : Form
     {
         _fadeTimer.Stop();
         if (DimWhenIdle && Visible && !_dragging && !_mouseInside && _hoverIndex == -1
-            && _activeSlot is null && _pinnedSlot is null)
+            && _activeSlot is null && _pinnedSlot is null && !IsBotQuickVisible)
         {
             _fadeTimer.Start();
         }
@@ -2102,6 +2406,7 @@ internal sealed class FloatingBarForm : Form
     private string GetSlotLabel(int idx) => idx switch
     {
         GripIndex => CompactMode ? "拖动换边 · 点击展开侧栏" : "拖动换边 · 点击收起侧栏",
+        BotIndex => _botEnabled is true ? "Bot 模式 · 已开启" : _botEnabled is false ? "Bot 模式 · 已关闭" : "Bot 模式",
         0 => "打开河狸工坊",
         1 => "主导详情",
         2 => "执行详情",
@@ -2127,6 +2432,7 @@ internal sealed class FloatingBarForm : Form
         if (index == 0)
         {
             DismissPeek();
+            if (IsBotQuickVisible && !IsBotQuickPinned) DismissBotQuick();
             _onAction("home", true);
             return;
         }
@@ -3124,4 +3430,626 @@ internal sealed class PeekForm : Form
         new("Microsoft YaHei UI", Math.Max(8f, S(px)), style, GraphicsUnit.Pixel);
 
     private int S(int px) => (int)Math.Round(px * _targetDpi / 96.0);
+}
+
+internal readonly record struct BotQuickCommand(string Action, string? Value);
+
+internal static class BotProtocol
+{
+    public static bool IsAllowedAction(string? action) => action is
+        "sync" or "chat" or "toggle" or "mode" or "target" or "save" or "off" or "panel" or "close" or "pin";
+
+    public static bool TryParseQuickCommand(string? raw, out BotQuickCommand command)
+    {
+        command = default;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            if (!root.TryGetProperty("action", out var actEl) || actEl.ValueKind != JsonValueKind.String) return false;
+            string? action = actEl.GetString();
+            if (action is null || (action != "resize" && !IsAllowedAction(action))) return false;
+
+            string? value = null;
+            if (root.TryGetProperty("value", out var valEl))
+            {
+                if (valEl.ValueKind == JsonValueKind.String) value = valEl.GetString();
+                else if (valEl.ValueKind != JsonValueKind.Null) return false;
+            }
+            if (action == "pin" && value is not ("1" or "0")) return false;
+
+            if (action == "chat" && (value is not { Length: 6 } ||
+                !System.Text.RegularExpressions.Regex.IsMatch(value, "^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$"))) return false;
+            if (action == "resize" && !TryParseHeight(value, out _)) return false;
+            command = new BotQuickCommand(action, value);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    internal static bool TryParseHeight(string? value, out int height)
+    {
+        height = 0;
+        return value is { Length: 3 } && value[0] is >= '1' and <= '5'
+            && value[1] is >= '0' and <= '9' && value[2] is >= '0' and <= '9'
+            && int.TryParse(value, out height) && height is >= 150 and <= 540;
+    }
+
+    public static string SerializeCommand(BotQuickCommand command)
+    {
+        if (!IsAllowedAction(command.Action))
+            throw new ArgumentException($"Unsupported bot action: {command.Action}", nameof(command));
+        return command.Value is null
+            ? JsonSerializer.Serialize(new { action = command.Action })
+            : JsonSerializer.Serialize(new { action = command.Action, value = command.Value });
+    }
+
+    public static string BuildBotCommandScript(string commandJson) =>
+        $"typeof window.botCommand==='function'?(window.botCommand(JSON.parse({JsonSerializer.Serialize(commandJson)})),true):false";
+
+    public static string BuildBotSyncScript(string stateJson) =>
+        $"typeof window.botSync==='function'?(window.botSync(JSON.parse({JsonSerializer.Serialize(stateJson)})),true):false";
+
+    public static bool TryExtractBotStateJson(JsonElement root, out string? stateJson, out bool? botEnabled)
+    {
+        stateJson = null;
+        botEnabled = null;
+        if (root.ValueKind != JsonValueKind.Object) return false;
+        if (!root.TryGetProperty("state", out var stateEl) || stateEl.ValueKind != JsonValueKind.Object) return false;
+        stateJson = JsonSerializer.Serialize(stateEl);
+        if (TryReadBool(stateEl, "enabled", out bool en)) botEnabled = en;
+        else if (TryReadBool(stateEl, "on", out bool on)) botEnabled = on;
+        else if (TryReadBool(stateEl, "active", out bool act)) botEnabled = act;
+        return true;
+    }
+
+    private static bool TryReadBool(JsonElement obj, string name, out bool value)
+    {
+        value = false;
+        if (!obj.TryGetProperty(name, out var el)) return false;
+        if (el.ValueKind == JsonValueKind.True) { value = true; return true; }
+        if (el.ValueKind == JsonValueKind.False) { value = false; return true; }
+        return false;
+    }
+}
+
+internal sealed class BotQuickForm : Form
+{
+    internal const int BaseWidth = 324;
+    internal const int BaseHeight = 197;
+    private int _logicalHeight = BaseHeight;
+    private long? _outsideSince;
+    private const int BaseRadius = 16;
+
+    private readonly FloatingBarForm _ownerBar;
+    private readonly string _htmlPath;
+    private readonly Func<Task<CoreWebView2Environment>> _getEnvironmentAsync;
+    private readonly Action<BotQuickCommand> _onCommand;
+    private readonly Action _onRequestSync;
+    private readonly WebView2 _webView;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly System.Windows.Forms.Timer _hoverTimer;
+
+    private Task? _initTask;
+    private int _targetDpi;
+    private Size _regionSize;
+    private int _regionRadius;
+    private bool _allowExit;
+    private bool _allowInitialNav;
+    private bool _loadingHtml;
+    private bool _missingHtml;
+    private bool _navReady;
+    private bool _stateDelivered;
+    private string? _latestStateJson;
+
+    public bool IsPinned { get; private set; }
+
+    public BotQuickForm(
+        FloatingBarForm ownerBar,
+        string htmlPath,
+        Func<Task<CoreWebView2Environment>> getEnvironmentAsync,
+        Action<BotQuickCommand> onCommand,
+        Action onRequestSync)
+    {
+        _ownerBar = ownerBar;
+        _htmlPath = htmlPath;
+        _getEnvironmentAsync = getEnvironmentAsync;
+        _onCommand = onCommand;
+        _onRequestSync = onRequestSync;
+        _targetDpi = Math.Max(96, DeviceDpi);
+
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        TopMost = true;
+        StartPosition = FormStartPosition.Manual;
+        AutoScaleMode = AutoScaleMode.None;
+        DoubleBuffered = true;
+        KeyPreview = true;
+        BackColor = Palette.Paper;
+        Padding = new Padding(1);
+
+        _webView = new WebView2
+        {
+            Dock = DockStyle.Fill,
+            DefaultBackgroundColor = Palette.Paper,
+        };
+        _webView.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape && !_ownerBar.IsDisposed && _ownerBar.HandleEscape())
+                e.Handled = true;
+        };
+        Controls.Add(_webView);
+
+        // WebView2 子窗口不保证把鼠标进出事件传给外层窗体。
+        _hoverTimer = new System.Windows.Forms.Timer { Interval = 40 };
+        _hoverTimer.Tick += (_, _) =>
+        {
+            if (_allowExit || IsDisposed || !Visible || IsPinned || _ownerBar.IsDisposed)
+            {
+                _hoverTimer.Stop();
+                return;
+            }
+            var point = Cursor.Position;
+            if (Bounds.Contains(point) || _ownerBar.IsPointOnBot(point) || CheckForegroundOwnership() == 2)
+            {
+                _outsideSince = null;
+                return;
+            }
+            long now = Environment.TickCount64;
+            _outsideSince ??= now;
+            if (now - _outsideSince.Value >= 300) _ownerBar.DismissBotQuick();
+        };
+    }
+
+    protected override bool ShowWithoutActivation => true;
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW
+            cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW
+            return cp;
+        }
+    }
+
+    public void SetPinned(bool pinned)
+    {
+        if (_allowExit || IsDisposed) return;
+        IsPinned = pinned;
+        _outsideSince = null;
+        if (pinned) _hoverTimer.Stop();
+        else if (Visible) _hoverTimer.Start();
+        if (_navReady && Visible && !_missingHtml) _ = SyncPinAsync();
+    }
+
+    public void CacheBotState(string stateJson)
+    {
+        if (_allowExit || IsDisposed) return;
+        _latestStateJson = stateJson;
+        _stateDelivered = false;
+    }
+
+    public void DeliverBotState(string stateJson)
+    {
+        if (_allowExit || IsDisposed) return;
+        _latestStateJson = stateJson;
+        _stateDelivered = false;
+        if (_navReady && !_missingHtml && Visible)
+            _ = FlushLatestStateAsync();
+    }
+
+    public void ShowPopover(
+        DockEdge edge,
+        bool effectiveTopMost,
+        Rectangle anchorScreen,
+        Rectangle railScreen,
+        Rectangle area,
+        int targetDpi)
+    {
+        if (_allowExit || IsDisposed) return;
+        _outsideSince = null;
+        UpdatePlacement(edge, effectiveTopMost, anchorScreen, railScreen, area, targetDpi);
+        if (!Visible)
+        {
+            Show();
+            if (_navReady && !_missingHtml) _ = SyncPinAsync();
+        }
+        if (!effectiveTopMost && IsHandleCreated)
+        {
+            NativeMethods.SetWindowPos(Handle, NativeMethods.HwndTop, 0, 0, 0, 0,
+                NativeMethods.SwpNoMove | NativeMethods.SwpNoSize | NativeMethods.SwpNoActivate);
+        }
+        if (!IsPinned) _hoverTimer.Start();
+
+        if (_initTask is null)
+            _initTask = InitWebViewAsync();
+        else if (_missingHtml && !_loadingHtml && File.Exists(_htmlPath) && !_webView.IsDisposed && _webView.CoreWebView2 is CoreWebView2 core)
+            _ = LoadHtmlAsync(core);
+
+        if (_navReady && !_missingHtml && !_stateDelivered && _latestStateJson is not null)
+            _ = FlushLatestStateAsync();
+        _onRequestSync();
+    }
+
+    public void UpdatePlacement(
+        DockEdge edge,
+        bool effectiveTopMost,
+        Rectangle anchorScreen,
+        Rectangle railScreen,
+        Rectangle area,
+        int targetDpi)
+    {
+        if (_allowExit || IsDisposed) return;
+        _targetDpi = Math.Max(96, targetDpi);
+        if (TopMost != effectiveTopMost) TopMost = effectiveTopMost;
+        var next = ComputePopoverBounds(edge, anchorScreen, railScreen, area, _targetDpi, _logicalHeight);
+        if (Bounds != next) Bounds = next;
+        ApplyRoundRegion();
+        if (Visible && !effectiveTopMost && IsHandleCreated)
+        {
+            NativeMethods.SetWindowPos(Handle, NativeMethods.HwndTop, 0, 0, 0, 0,
+                NativeMethods.SwpNoMove | NativeMethods.SwpNoSize | NativeMethods.SwpNoActivate);
+        }
+        Invalidate();
+    }
+
+    public void HidePopover()
+    {
+        _hoverTimer.Stop();
+        IsPinned = false;
+        if (!IsDisposed && Visible) Hide();
+        if (!_allowExit && !_ownerBar.IsDisposed) _ownerBar.OnBotQuickHidden();
+    }
+
+    public void AllowExitAndClose()
+    {
+        _allowExit = true;
+        _hoverTimer.Stop();
+        if (IsDisposed) return;
+        if (IsHandleCreated) Close();
+        else Dispose();
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Escape && !_ownerBar.IsDisposed && _ownerBar.HandleEscape())
+            return true;
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        _targetDpi = Math.Max(96, e.DeviceDpiNew);
+        ApplyRoundRegion();
+        Invalidate();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!_allowExit && e.CloseReason is not (CloseReason.WindowsShutDown or CloseReason.TaskManagerClosing or CloseReason.ApplicationExitCall))
+        {
+            e.Cancel = true;
+            HidePopover();
+            return;
+        }
+        base.OnFormClosing(e);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (Width <= 0 || Height <= 0) return;
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Palette.Paper);
+        using var path = FloatingBarForm.RoundRect(new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), S(BaseRadius));
+        using var pen = new Pen(Palette.PaperBorder, 1f);
+        g.DrawPath(pen, path);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _allowExit = true;
+            _hoverTimer.Stop();
+            _hoverTimer.Dispose();
+            try { _cts.Cancel(); } catch { }
+            _cts.Dispose();
+            if (!_webView.IsDisposed) _webView.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    private async Task InitWebViewAsync()
+    {
+        try
+        {
+            var env = await _getEnvironmentAsync();
+            if (_allowExit || IsDisposed || _webView.IsDisposed) return;
+
+            await _webView.EnsureCoreWebView2Async(env);
+            if (_allowExit || IsDisposed || _webView.IsDisposed || _webView.CoreWebView2 is null) return;
+
+            var core = _webView.CoreWebView2;
+            var s = core.Settings;
+            s.IsScriptEnabled = true;
+            s.IsWebMessageEnabled = true;
+            s.AreHostObjectsAllowed = false;
+            s.AreDevToolsEnabled = false;
+            s.AreBrowserAcceleratorKeysEnabled = false;
+            s.AreDefaultContextMenusEnabled = false;
+            s.IsStatusBarEnabled = false;
+            s.IsZoomControlEnabled = false;
+            s.IsBuiltInErrorPageEnabled = false;
+
+            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+            core.WebResourceRequested += (_, e) =>
+            {
+                if (!MainForm.IsAllowedResourceUri(e.Request.Uri))
+                    e.Response = env.CreateWebResourceResponse(null, 403, "Blocked", "Content-Type: text/plain");
+            };
+            core.NavigationStarting += (_, e) =>
+            {
+                if (_allowInitialNav && !e.IsUserInitiated && !e.IsRedirected && MainForm.IsAllowedNavUri(e.Uri))
+                    _allowInitialNav = false;
+                else
+                    e.Cancel = true;
+            };
+            core.FrameNavigationStarting += (_, e) => e.Cancel = true;
+            core.NewWindowRequested += (_, e) => e.Handled = true;
+            core.DownloadStarting += (_, e) => { e.Cancel = true; e.Handled = true; };
+            core.NavigationCompleted += (_, e) =>
+            {
+                _allowInitialNav = false;
+                if (_allowExit || IsDisposed || _missingHtml || !e.IsSuccess) return;
+                _navReady = true;
+                if (Visible)
+                {
+                    _ = SyncPinAsync();
+                    if (_latestStateJson is not null)
+                        _ = FlushLatestStateAsync();
+                    _onRequestSync();
+                }
+            };
+            core.ProcessFailed += (_, e) =>
+            {
+                if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.BrowserProcessExited
+                    or CoreWebView2ProcessFailedKind.RenderProcessExited
+                    or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+                {
+                    _navReady = false;
+                    _allowInitialNav = false;
+                    if (!_allowExit && !IsDisposed)
+                    {
+                        if (!_ownerBar.IsDisposed) _ownerBar.OnBotQuickHidden();
+                        if (IsHandleCreated)
+                        {
+                            try { BeginInvoke(() => { if (!IsDisposed) AllowExitAndClose(); }); } catch { }
+                        }
+                    }
+                }
+            };
+            core.WebMessageReceived += OnWebMessageReceived;
+
+            await LoadHtmlAsync(core);
+        }
+        catch (OperationCanceledException) { }
+        catch
+        {
+            _allowInitialNav = false;
+            if (!_allowExit && !IsDisposed)
+                _initTask = null;
+        }
+    }
+
+    private async Task LoadHtmlAsync(CoreWebView2 core)
+    {
+        if (_loadingHtml || _allowExit || IsDisposed || _webView.IsDisposed) return;
+        _loadingHtml = true;
+        try
+        {
+            if (!File.Exists(_htmlPath))
+            {
+                _missingHtml = true;
+                _navReady = false;
+                _allowInitialNav = true;
+                core.NavigateToString("<!doctype html><meta charset=utf-8><body style='font-family:sans-serif;padding:20px;color:#302A23;background:#FFFAF0'>找不到 bot-quick.html，请确认文件位于程序同级目录。</body>");
+                return;
+            }
+
+            string html = await File.ReadAllTextAsync(_htmlPath, Encoding.UTF8, _cts.Token);
+            if (_allowExit || IsDisposed || _webView.IsDisposed || !ReferenceEquals(_webView.CoreWebView2, core)) return;
+            _missingHtml = false;
+            _navReady = false;
+            _stateDelivered = false;
+            _allowInitialNav = true;
+            core.NavigateToString(html);
+        }
+        catch (OperationCanceledException) { _allowInitialNav = false; }
+        catch
+        {
+            _allowInitialNav = false;
+            _missingHtml = true;
+            _navReady = false;
+        }
+        finally
+        {
+            _loadingHtml = false;
+        }
+    }
+
+    private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        if (_allowExit || IsDisposed || _missingHtml) return;
+        if (!MainForm.IsAllowedNavUri(e.Source)) return;
+
+        string raw;
+        try { raw = e.TryGetWebMessageAsString(); }
+        catch (ArgumentException) { return; }
+
+        if (!BotProtocol.TryParseQuickCommand(raw, out var cmd)) return;
+        if (cmd.Action == "resize")
+        {
+            if (BotProtocol.TryParseHeight(cmd.Value, out int height) && height != _logicalHeight)
+            {
+                _logicalHeight = height;
+                if (Visible && !_ownerBar.IsDisposed) _ownerBar.RepositionBotQuick();
+            }
+            return;
+        }
+        if (Visible || cmd.Action == "sync") _onCommand(cmd);
+    }
+
+    private async Task SyncPinAsync()
+    {
+        if (_webView.IsDisposed || _webView.CoreWebView2 is not CoreWebView2 core) return;
+        try
+        {
+            await core.ExecuteScriptAsync(IsPinned
+                ? "typeof window.botSetPinned==='function' && window.botSetPinned(true)"
+                : "typeof window.botSetPinned==='function' && window.botSetPinned(false)");
+        }
+        catch { }
+    }
+
+    private async Task FlushLatestStateAsync()
+    {
+        if (_allowExit || IsDisposed || !_navReady || _missingHtml || _webView.IsDisposed) return;
+        var core = _webView.CoreWebView2;
+        string? json = _latestStateJson;
+        if (core is null || json is null) return;
+        try
+        {
+            string script = BotProtocol.BuildBotSyncScript(json);
+            string res = await core.ExecuteScriptAsync(script);
+            if (!_allowExit && !IsDisposed && res == "true" && ReferenceEquals(_latestStateJson, json))
+                _stateDelivered = true;
+        }
+        catch { }
+    }
+
+    private int CheckForegroundOwnership()
+    {
+        if (!IsHandleCreated) return 0;
+        IntPtr fg = NativeMethods.GetForegroundWindow();
+        if (fg == IntPtr.Zero) return 0;
+        if (fg == Handle || NativeMethods.IsChild(Handle, fg)) return 1;
+        if (NativeMethods.GetWindow(fg, NativeMethods.GwOwner) == Handle) return 2;
+        try
+        {
+            var core = !_webView.IsDisposed ? _webView.CoreWebView2 : null;
+            if (core is not null)
+            {
+                uint browserPid = core.BrowserProcessId;
+                if (browserPid != 0)
+                {
+                    NativeMethods.GetWindowThreadProcessId(fg, out uint fgPid);
+                    if (fgPid == browserPid) return 2;
+                }
+            }
+        }
+        catch { }
+        return 0;
+    }
+
+    private void ApplyRoundRegion()
+    {
+        if (Width <= 0 || Height <= 0) return;
+        int radius = S(BaseRadius);
+        if (_regionSize == Size && _regionRadius == radius) return;
+        _regionSize = Size;
+        _regionRadius = radius;
+        var old = Region;
+        using var path = FloatingBarForm.RoundRect(new RectangleF(0, 0, Width, Height), radius);
+        Region = new Region(path);
+        old?.Dispose();
+    }
+
+    private int S(int px) => (int)Math.Round(px * _targetDpi / 96.0);
+
+    internal static Rectangle ComputePopoverBounds(
+        DockEdge edge,
+        Rectangle anchorScreen,
+        Rectangle railScreen,
+        Rectangle area,
+        int targetDpi,
+        int logicalHeight = BaseHeight)
+    {
+        int Scale(int px) => (int)Math.Round(px * Math.Max(96, targetDpi) / 96.0);
+        int margin = Math.Min(Scale(8), Math.Max(0, (Math.Min(area.Width, area.Height) - 1) / 2));
+        int gap = Scale(10);
+        int maxW = Math.Max(1, area.Width - margin * 2);
+        int maxH = Math.Max(1, area.Height - margin * 2);
+        int width = Math.Min(maxW, Scale(BaseWidth));
+        int height = Math.Min(maxH, Scale(logicalHeight));
+
+        if (!railScreen.IsEmpty)
+        {
+            if (edge is DockEdge.Top or DockEdge.Bottom)
+            {
+                int availBelow = area.Bottom - margin - (railScreen.Bottom + gap);
+                int availAbove = (railScreen.Top - gap) - (area.Top + margin);
+                int bestAvail = Math.Max(availBelow, availAbove);
+                if (bestAvail > 0)
+                    height = Math.Min(height, bestAvail);
+            }
+            else
+            {
+                int availRight = area.Right - margin - (railScreen.Right + gap);
+                int availLeft = (railScreen.Left - gap) - (area.Left + margin);
+                int bestAvail = Math.Max(availRight, availLeft);
+                if (bestAvail > 0)
+                    width = Math.Min(width, bestAvail);
+            }
+        }
+
+        int minX = area.Left + margin;
+        int maxX = Math.Max(minX, area.Right - margin - width);
+        int minY = area.Top + margin;
+        int maxY = Math.Max(minY, area.Bottom - margin - height);
+        int x, y;
+        if (railScreen.IsEmpty)
+        {
+            x = FloatingBarForm.Clamp(anchorScreen.Left - gap - width, minX, maxX);
+            y = FloatingBarForm.Clamp(anchorScreen.Top + anchorScreen.Height / 2 - height / 2, minY, maxY);
+        }
+        else if (edge is DockEdge.Top or DockEdge.Bottom)
+        {
+            x = FloatingBarForm.Clamp(anchorScreen.Left + anchorScreen.Width / 2 - width / 2, minX, maxX);
+            int belowY = railScreen.Bottom + gap;
+            int aboveY = railScreen.Top - gap - height;
+            y = edge == DockEdge.Top
+                ? (belowY + height <= area.Bottom - margin ? belowY
+                  : aboveY >= minY ? aboveY
+                  : FloatingBarForm.Clamp(belowY, minY, maxY))
+                : (aboveY >= minY ? aboveY
+                  : belowY + height <= area.Bottom - margin ? belowY
+                  : FloatingBarForm.Clamp(aboveY, minY, maxY));
+        }
+        else
+        {
+            y = FloatingBarForm.Clamp(anchorScreen.Top + anchorScreen.Height / 2 - height / 2, minY, maxY);
+            int rightX = railScreen.Right + gap;
+            int leftX = railScreen.Left - gap - width;
+            x = edge == DockEdge.Left
+                ? (rightX + width <= area.Right - margin ? rightX
+                  : leftX >= minX ? leftX
+                  : FloatingBarForm.Clamp(rightX, minX, maxX))
+                : (leftX >= minX ? leftX
+                  : rightX + width <= area.Right - margin ? rightX
+                  : FloatingBarForm.Clamp(leftX, minX, maxX));
+        }
+        // 跨屏拖动时侧栏可能仍有一部分在另一块屏幕上。
+        x = FloatingBarForm.Clamp(x, minX, maxX);
+        y = FloatingBarForm.Clamp(y, minY, maxY);
+        return new Rectangle(x, y, width, height);
+    }
 }

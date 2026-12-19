@@ -4,7 +4,7 @@ import QuartzCore
 import WebKit
 
 private enum NativeAction: String {
-    case home, tasks, setup, pause, quit, lead, work, review
+    case home, tasks, setup, pause, quit, lead, work, review, bot
     case quota, refresh, expiry, rules, smart
 }
 
@@ -1676,8 +1676,10 @@ private final class PeekPanel: NSPanel {
 }
 
 private final class SidePanel: NSPanel {
-    static let compactVerticalSize = NSSize(width: 54, height: 310)
-    static let compactHorizontalSize = NSSize(width: 310, height: 54)
+    static let compactVerticalSize = NSSize(width: 54, height: 350)
+    static let compactHorizontalSize = NSSize(width: 350, height: 54)
+    static let expandedVerticalSize = NSSize(width: 142, height: 350)
+    static let expandedHorizontalSize = NSSize(width: 560, height: 54)
     static let desktopLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
     private static let floatingBehavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     private static let desktopBehavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
@@ -1711,6 +1713,11 @@ private final class SidePanel: NSPanel {
     private let headless: Bool
     private let onAction: (NativeAction) -> Void
     private let onLayerChanged: (() -> Void)?
+    var onBotHoverChanged: ((Bool) -> Void)?
+    var botQuickPinned: (() -> Bool)?
+    var onToggleBotQuick: (() -> Void)?
+    var onDismissBotQuick: (() -> Void)?
+    var onGeometryChanged: (() -> Void)?
     private let pillView = PillBackgroundView()
     private let stackView = NSStackView()
     private let gripButton = HoverButton(cornerRadius: 8)
@@ -1721,6 +1728,7 @@ private final class SidePanel: NSPanel {
     private let separator = NSView()
     private var brandRow: RailRow!
     private var roleRows: [PeekSlot: RailRow] = [:]
+    private var botRow: RailRow!
     private var tasksRow: RailRow!
     private var quotaRow: RailRow!
     private var settingsRow: RailRow!
@@ -1760,6 +1768,7 @@ private final class SidePanel: NSPanel {
     private(set) var reduceMotion = false
     private(set) var activeSlot: PeekSlot?
     private(set) var pinnedSlot: PeekSlot?
+    private(set) var isBotQuickOpen = false
     private var snapshot = WorkshopSnapshot()
 
     var isPanelVisible: Bool { isShown }
@@ -2033,6 +2042,9 @@ private final class SidePanel: NSPanel {
         fadeTimer?.invalidate()
         fadeTimer = nil
         dismissPeek()
+        if isBotQuickOpen {
+            onDismissBotQuick?()
+        }
         isShown = false
         if isTempFront {
             isTempFront = false
@@ -2160,6 +2172,10 @@ private final class SidePanel: NSPanel {
 
     func hoverSlot(_ slot: PeekSlot) {
         guard isPanelVisible, !isDragging else { return }
+        if isBotQuickOpen {
+            guard botQuickPinned?() != true else { return }
+            onDismissBotQuick?()
+        }
         peekCloseTimer?.invalidate()
         cancelFadeAndRestore()
         if let pinned = pinnedSlot, pinned != slot {
@@ -2175,6 +2191,9 @@ private final class SidePanel: NSPanel {
         guard isPanelVisible else { return }
         peekCloseTimer?.invalidate()
         cancelFadeAndRestore()
+        if isBotQuickOpen {
+            onDismissBotQuick?()
+        }
         if pinnedSlot == slot {
             dismissPeek()
             return
@@ -2209,6 +2228,10 @@ private final class SidePanel: NSPanel {
 
     @discardableResult
     func handleEscape() -> Bool {
+        if isBotQuickOpen {
+            onDismissBotQuick?()
+            return true
+        }
         guard activeSlot != nil || pinnedSlot != nil else { return false }
         dismissPeek()
         return true
@@ -2241,6 +2264,59 @@ private final class SidePanel: NSPanel {
 
     func triggerGripClickForSelfTest() {
         gripButton.performClick(nil)
+    }
+
+    func triggerBotClickForSelfTest() {
+        botRow?.button.performClick(nil)
+    }
+
+    func triggerBotHoverForSelfTest(_ inside: Bool) {
+        botRow?.button.onHoverChanged?(inside)
+    }
+
+    func botButtonAnchorRect() -> NSRect {
+        pillView.layoutSubtreeIfNeeded()
+        if let btn = botRow?.button {
+            let inWin = btn.convert(btn.bounds, to: nil)
+            return NSRect(x: frame.minX + inWin.minX, y: frame.minY + inWin.minY, width: inWin.width, height: inWin.height)
+        }
+        return frame
+    }
+
+    func setBotQuickOpen(_ open: Bool) {
+        if open && (activeSlot != nil || pinnedSlot != nil) {
+            dismissPeek()
+        }
+        guard isBotQuickOpen != open else {
+            updateSlotHighlights()
+            return
+        }
+        isBotQuickOpen = open
+        updateSlotHighlights()
+        if open {
+            cancelFadeAndRestore()
+        } else {
+            scheduleFadeIfIdle()
+        }
+    }
+
+    func allArrangedItemsFitBounds(tolerance: CGFloat = 0.75) -> Bool {
+        pillView.layoutSubtreeIfNeeded()
+        let bounds = pillView.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return false }
+        let visibleItems = stackView.arrangedSubviews.filter { !$0.isHidden }
+        guard !visibleItems.isEmpty else { return false }
+        for item in visibleItems {
+            let rect = item.convert(item.bounds, to: pillView)
+            guard rect.width > 0, rect.height > 0,
+                  rect.minX >= bounds.minX - tolerance,
+                  rect.minY >= bounds.minY - tolerance,
+                  rect.maxX <= bounds.maxX + tolerance,
+                  rect.maxY <= bounds.maxY + tolerance else {
+                return false
+            }
+        }
+        return true
     }
 
     func containsScreenPoint(_ point: NSPoint) -> Bool {
@@ -2293,6 +2369,16 @@ private final class SidePanel: NSPanel {
                     row.iconBox.layer?.borderColor = border.cgColor
                     row.iconBox.layer?.borderWidth = width
                 }
+            }
+        }
+        if let bot = botRow {
+            let lit = isBotQuickOpen
+            bot.button.isLit = lit
+            let border = lit ? WorkshopPalette.coinLitBorder : WorkshopPalette.coinBorder
+            let width: CGFloat = isCompact ? (lit ? 2.5 : 1.0) : (lit ? 2.0 : 1.0)
+            pillView.effectiveAppearance.performAsCurrentDrawingAppearance {
+                bot.iconBox.layer?.borderColor = border.cgColor
+                bot.iconBox.layer?.borderWidth = width
             }
         }
     }
@@ -2641,6 +2727,38 @@ private final class SidePanel: NSPanel {
             stackView.addArrangedSubview(row.button)
         }
 
+        let bot = makeRailRow(
+            id: "bot",
+            cornerRadius: 17,
+            iconSize: 34,
+            title: "Bot 模式",
+            titleSize: 11.5,
+            titleWeight: .semibold,
+            hasDetail: true,
+            hasTrailing: false
+        )
+        bot.detailLabel?.stringValue = "点击固定"
+        let botURL = resourceURL?.appendingPathComponent("Bot.png") ?? URL(fileURLWithPath: "/nonexistent/Bot.png")
+        bot.iconView.image = makeCircularImage(from: botURL, diameter: 34, fallback: "B")
+        bot.iconView.imageScaling = .scaleProportionallyUpOrDown
+        bot.iconBox.layer?.cornerRadius = 17
+        bot.iconBox.layer?.borderColor = WorkshopPalette.coinBorder.cgColor
+        bot.iconBox.layer?.borderWidth = 1
+        bot.button.toolTip = "Bot 模式"
+        bot.button.setAccessibilityLabel("Bot 模式")
+        bot.button.litBorderColor = WorkshopPalette.coinLitBorder
+        bot.button.target = self
+        bot.button.action = #selector(handleBotClick)
+        bot.button.onHoverChanged = { [weak self] inside in
+            guard let self, !self.isDragging else { return }
+            if !inside || (self.isPanelVisible && self.pinnedSlot == nil) {
+                self.onBotHoverChanged?(inside)
+            }
+            if inside { self.cancelFadeAndRestore() } else { self.scheduleFadeIfIdle() }
+        }
+        botRow = bot
+        stackView.addArrangedSubview(bot.button)
+
         separator.identifier = NSUserInterfaceItemIdentifier("separator")
         separator.translatesAutoresizingMaskIntoConstraints = false
         separator.wantsLayer = true
@@ -2743,16 +2861,26 @@ private final class SidePanel: NSPanel {
         clickSlot(slot)
     }
 
+    @objc private func handleBotClick() {
+        guard isPanelVisible else { return }
+        peekCloseTimer?.invalidate()
+        cancelFadeAndRestore()
+        if activeSlot != nil || pinnedSlot != nil {
+            dismissPeek()
+        }
+        onToggleBotQuick?()
+    }
+
     private func targetPanelSize(for edge: DockEdge, visible: NSRect) -> NSSize {
         if isCompact {
             return edge.isHorizontal ? Self.compactHorizontalSize : Self.compactVerticalSize
         }
         if edge.isHorizontal {
-            let maxW = max(360, visible.width - Self.edgeInset * 2)
-            return NSSize(width: min(468, maxW), height: 54)
+            let maxW = max(412, visible.width - Self.edgeInset * 2)
+            return NSSize(width: min(Self.expandedHorizontalSize.width, maxW), height: Self.expandedHorizontalSize.height)
         }
         let maxW = max(160, visible.width - Self.edgeInset * 2)
-        return NSSize(width: min(142, maxW), height: 310)
+        return NSSize(width: min(Self.expandedVerticalSize.width, maxW), height: Self.expandedVerticalSize.height)
     }
 
     private func chevronSymbol(for edge: DockEdge) -> String {
@@ -2784,8 +2912,9 @@ private final class SidePanel: NSPanel {
         }
 
         let rowW = max(116, targetSize.width - 26)
-        let fixedHorizW: CGFloat = 24 + 24 + 28 + 1 + 28 * 3 + 8 * 6
-        let roleHorizW = max(48, floor((targetSize.width - fixedHorizW) / 3))
+        let totalGaps = CGFloat(max(0, stackView.arrangedSubviews.count - 1)) * stackView.spacing
+        let fixedHorizW: CGFloat = 24 + (expandedHorizontal ? 24 : 17) + 28 + 1 + 28 * 3 + totalGaps
+        let roleHorizW = max(48, floor((targetSize.width - fixedHorizW) / 4))
 
         NSLayoutConstraint.deactivate(gripCompactVertical)
         NSLayoutConstraint.deactivate(gripCompactHorizontal)
@@ -2823,8 +2952,11 @@ private final class SidePanel: NSPanel {
             configureRowMode(brandRow, width: 28, height: 28, iconSize: 24, iconLeadingOffset: 0, showText: false, showTrailing: false, cornerRadius: 14)
         }
 
-        for slot in [PeekSlot.lead, .work, .review] {
-            guard let row = roleRows[slot] else { continue }
+        var coinRows: [RailRow] = [PeekSlot.lead, .work, .review].compactMap { roleRows[$0] }
+        if let bot = botRow {
+            coinRows.append(bot)
+        }
+        for row in coinRows {
             if expandedVertical {
                 configureRowMode(row, width: rowW, height: 36, iconSize: 32, iconLeadingOffset: 5, showText: true, showTrailing: false, cornerRadius: 12)
                 row.iconBox.layer?.cornerRadius = 16
@@ -2951,6 +3083,7 @@ private final class SidePanel: NSPanel {
         if shouldDisplay {
             invalidateShadow()
         }
+        onGeometryChanged?()
         return target
     }
 
@@ -3006,6 +3139,7 @@ private final class SidePanel: NSPanel {
                     didDrag = true
                     lastDockedFrame = nil
                     dismissPeek()
+                    if isBotQuickOpen { onDismissBotQuick?() }
                 }
                 if didDrag {
                     setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
@@ -3064,12 +3198,13 @@ private final class SidePanel: NSPanel {
     private func scheduleFadeIfIdle() {
         fadeTimer?.invalidate()
         guard !headless, dimWhenIdle, isPanelVisible, !isHovered, !isPeekHovered, !isDragging,
-              activeSlot == nil, pinnedSlot == nil else {
+              activeSlot == nil, pinnedSlot == nil, !isBotQuickOpen else {
             return
         }
         fadeTimer = Timer.scheduledTimer(withTimeInterval: Self.idleFadeDelay, repeats: false) { [weak self] _ in
             guard let self = self, self.dimWhenIdle, self.isPanelVisible, !self.isHovered,
-                  !self.isPeekHovered, !self.isDragging, self.activeSlot == nil, self.pinnedSlot == nil else {
+                  !self.isPeekHovered, !self.isDragging, self.activeSlot == nil, self.pinnedSlot == nil,
+                  !self.isBotQuickOpen else {
                 return
             }
             if self.reduceMotion {
@@ -3081,6 +3216,475 @@ private final class SidePanel: NSPanel {
                 }
             }
         }
+    }
+}
+
+private enum BotQuickAction: String {
+    case sync, chat, toggle, mode, target, save, off, panel, close, pin, resize
+}
+
+private struct BotQuickMessage: Equatable {
+    let action: BotQuickAction
+    let value: String?
+
+    static func parse(body: Any) -> BotQuickMessage? {
+        guard let raw = body as? String,
+              let data = raw.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],
+              let actionRaw = obj["action"] as? String,
+              let action = BotQuickAction(rawValue: actionRaw) else {
+            return nil
+        }
+        let parsedValue: String?
+        if let rawVal = obj["value"], !(rawVal is NSNull) {
+            guard let strVal = rawVal as? String else { return nil }
+            parsedValue = strVal
+        } else {
+            parsedValue = nil
+        }
+        if action == .pin {
+            guard parsedValue == "1" || parsedValue == "0" else { return nil }
+        }
+        if action == .chat {
+            guard let code = parsedValue, code.count == 6,
+                  code.allSatisfy({ "23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains($0) }) else { return nil }
+        }
+        if action == .resize {
+            guard let value = parsedValue, let height = Int(value),
+                  (150...540).contains(height), String(height) == value else { return nil }
+        }
+        return BotQuickMessage(action: action, value: parsedValue)
+    }
+
+    func serializedCommandJSON() -> String? {
+        guard action != .resize else { return nil }
+        var dict: [String: String] = ["action": action.rawValue]
+        if let value = value {
+            dict["value"] = value
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: []) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+private func serializeBotStateJSON(_ rawState: Any?) -> String? {
+    guard let dict = rawState as? [String: Any],
+          JSONSerialization.isValidJSONObject(dict),
+          let data = try? JSONSerialization.data(withJSONObject: dict, options: []) else {
+        return nil
+    }
+    return String(data: data, encoding: .utf8)
+}
+
+private final class BotQuickWebView: WKWebView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
+
+private final class BotQuickPanel: NSPanel, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+    static let preferredSize = NSSize(width: 324, height: 197)
+    var requestedHeight = BotQuickPanel.preferredSize.height
+
+    private let headless: Bool
+    private let resourceURL: URL?
+    private let captureTestErrors: Bool
+    let containerView = PeekContentView(frame: .zero)
+    private(set) var webView: BotQuickWebView!
+
+    private(set) var isShown = false
+    private(set) var isPinned = false
+    private(set) var isWebLoaded = false
+    private(set) var loadFailed = false
+    private(set) var loadedRealHTML = false
+
+    private var hasStartedLoad = false
+    private var allowInitialLoad = false
+    private var initialNavigation: WKNavigation?
+    private var pendingStateJSON: String?
+
+    var onRawMessage: ((Any) -> Void)?
+    var onShownChanged: ((Bool) -> Void)?
+
+    init(resourceURL: URL?, headless: Bool, captureTestErrors: Bool = false) {
+        self.resourceURL = resourceURL
+        self.headless = headless
+        self.captureTestErrors = captureTestErrors
+        super.init(
+            contentRect: NSRect(origin: .zero, size: Self.preferredSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        appearance = NSAppearance(named: .aqua)
+        level = .floating
+        collectionBehavior = SidePanel.collectionBehavior(forFloating: true)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        hidesOnDeactivate = false
+        isMovableByWindowBackground = false
+        isReleasedWhenClosed = false
+        becomesKeyOnlyIfNeeded = true
+
+        containerView.frame = NSRect(origin: .zero, size: Self.preferredSize)
+        containerView.autoresizingMask = [.width, .height]
+        contentView = containerView
+
+        let contentController = WKUserContentController()
+        contentController.add(WeakScriptMessageHandler(self), name: "botQuick")
+        if captureTestErrors {
+            let errHook = """
+            window.__botQuickTestErrors = [];
+            window.addEventListener('error', e => window.__botQuickTestErrors.push(String(e.message || e.error || 'error')));
+            window.addEventListener('unhandledrejection', e => window.__botQuickTestErrors.push(String(e.reason?.message || e.reason || 'rejection')));
+            """
+            contentController.addUserScript(WKUserScript(source: errHook, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+
+        let config = WKWebViewConfiguration()
+        config.userContentController = contentController
+        config.websiteDataStore = .nonPersistent()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.preferences.isFraudulentWebsiteWarningEnabled = false
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.mediaTypesRequiringUserActionForPlayback = .all
+
+        let wv = BotQuickWebView(frame: containerView.bounds, configuration: config)
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        wv.allowsBackForwardNavigationGestures = false
+        wv.allowsMagnification = false
+        wv.allowsLinkPreview = false
+        wv.autoresizingMask = [.width, .height]
+        containerView.addSubview(wv)
+        webView = wv
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    static func computeFrame(
+        edge: DockEdge,
+        anchorRect: NSRect,
+        railFrame: NSRect,
+        visibleFrame: NSRect,
+        requestedHeight: CGFloat = preferredSize.height
+    ) -> NSRect {
+        let gap: CGFloat = 10
+        let margin: CGFloat = 8
+        var maxWidth = max(1, visibleFrame.width - margin * 2)
+        var maxHeight = max(1, visibleFrame.height - margin * 2)
+
+        if edge.isHorizontal {
+            let sideSpace = edge == .top
+                ? railFrame.minY - gap - (visibleFrame.minY + margin)
+                : (visibleFrame.maxY - margin) - (railFrame.maxY + gap)
+            if sideSpace > 0 {
+                maxHeight = min(maxHeight, sideSpace)
+            }
+        } else {
+            let sideSpace = edge == .left
+                ? (visibleFrame.maxX - margin) - (railFrame.maxX + gap)
+                : railFrame.minX - gap - (visibleFrame.minX + margin)
+            if sideSpace > 0 {
+                maxWidth = min(maxWidth, sideSpace)
+            }
+        }
+
+        let width = min(preferredSize.width, maxWidth)
+        let height = min(requestedHeight, maxHeight)
+
+        func clamp(_ value: CGFloat, _ low: CGFloat, _ high: CGFloat) -> CGFloat {
+            low > high ? floor((low + high) / 2) : min(max(value, low), high)
+        }
+
+        let originX: CGFloat
+        let originY: CGFloat
+        if edge.isHorizontal {
+            originX = clamp(
+                anchorRect.midX - width / 2,
+                visibleFrame.minX + margin,
+                visibleFrame.maxX - margin - width
+            )
+            originY = edge == .top
+                ? clamp(railFrame.minY - gap - height, visibleFrame.minY + margin, visibleFrame.maxY - margin - height)
+                : clamp(railFrame.maxY + gap, visibleFrame.minY + margin, visibleFrame.maxY - margin - height)
+        } else {
+            originX = edge == .left
+                ? clamp(railFrame.maxX + gap, visibleFrame.minX + margin, visibleFrame.maxX - margin - width)
+                : clamp(railFrame.minX - gap - width, visibleFrame.minX + margin, visibleFrame.maxX - margin - width)
+            originY = clamp(
+                anchorRect.midY - height / 2,
+                visibleFrame.minY + margin,
+                visibleFrame.maxY - margin - height
+            )
+        }
+
+        return NSRect(x: originX, y: originY, width: width, height: height)
+    }
+
+    func setPinned(_ pinned: Bool) {
+        isPinned = pinned
+        syncPinIfLoaded()
+    }
+
+    private func syncPinIfLoaded() {
+        guard isWebLoaded else { return }
+        webView.callAsyncJavaScript(
+            "if (typeof window.botSetPinned === 'function') window.botSetPinned(pinned);",
+            arguments: ["pinned": isPinned], in: nil, in: .page, completionHandler: nil
+        )
+    }
+
+    func ensureLoadedIfNeeded() {
+        guard !hasStartedLoad || loadFailed else { return }
+        loadHTML()
+    }
+
+    func loadHTML() {
+        hasStartedLoad = true
+        isWebLoaded = false
+        loadFailed = false
+        loadedRealHTML = false
+        let htmlURL = resourceURL?.appendingPathComponent("bot-quick.html").standardizedFileURL
+        if let url = htmlURL, let html = try? String(contentsOf: url, encoding: .utf8) {
+            loadedRealHTML = true
+            allowInitialLoad = true
+            initialNavigation = webView.loadHTMLString(html, baseURL: nil)
+            return
+        }
+        loadFailed = true
+        let fallbackHTML = "<!doctype html><meta charset=\"utf-8\"><body style=\"margin:0;padding:18px;font:13px -apple-system,sans-serif;background:#FFFAF0;color:#6A5949\">暂未找到 bot-quick.html</body>"
+        allowInitialLoad = true
+        initialNavigation = webView.loadHTMLString(fallbackHTML, baseURL: nil)
+    }
+
+    func showPanel(
+        edge: DockEdge,
+        anchorRect: NSRect,
+        railFrame: NSRect,
+        railWindowNumber: Int,
+        railIsFloating: Bool,
+        visibleFrame: NSRect
+    ) {
+        ensureLoadedIfNeeded()
+        let wasShown = isShown
+        isShown = true
+        repositionIfShown(edge: edge, anchorRect: anchorRect, railFrame: railFrame,
+                          railWindowNumber: railWindowNumber, railIsFloating: railIsFloating,
+                          visibleFrame: visibleFrame)
+        if !wasShown { onShownChanged?(true) }
+        flushPendingStateIfPossible()
+    }
+
+    func repositionIfShown(
+        edge: DockEdge,
+        anchorRect: NSRect,
+        railFrame: NSRect,
+        railWindowNumber: Int,
+        railIsFloating: Bool,
+        visibleFrame: NSRect
+    ) {
+        guard isShown else { return }
+        let targetFrame = Self.computeFrame(
+            edge: edge,
+            anchorRect: anchorRect,
+            railFrame: railFrame,
+            visibleFrame: visibleFrame,
+            requestedHeight: requestedHeight
+        )
+        collectionBehavior = SidePanel.collectionBehavior(forFloating: railIsFloating)
+        level = SidePanel.windowLevel(forFloating: railIsFloating)
+        setFrame(targetFrame, display: !headless)
+        containerView.layoutSubtreeIfNeeded()
+        if !headless {
+            if railIsFloating { orderFrontRegardless() } else { orderFront(nil) }
+            if railWindowNumber > 0 {
+                order(.above, relativeTo: railWindowNumber)
+            }
+            invalidateShadow()
+        }
+    }
+
+    func hidePanel() {
+        let wasShown = isShown
+        isShown = false
+        if !headless {
+            orderOut(nil)
+        }
+        if wasShown {
+            onShownChanged?(false)
+        }
+    }
+
+    func deliverBotState(json: String) {
+        pendingStateJSON = json
+        flushPendingStateIfPossible()
+    }
+
+    func flushPendingStateIfPossible() {
+        guard isWebLoaded, let json = pendingStateJSON else { return }
+        webView.callAsyncJavaScript(
+            "if (typeof window.botSync === 'function') { window.botSync(JSON.parse(json)); return true; } return false;",
+            arguments: ["json": json],
+            in: nil,
+            in: .page
+        ) { [weak self] result in
+            guard let self = self else { return }
+            if case .success(let val) = result, extractBool(val) == true {
+                if self.pendingStateJSON == json {
+                    self.pendingStateJSON = nil
+                }
+            }
+        }
+    }
+
+    func teardown() {
+        hidePanel()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "botQuick")
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "botQuick",
+              message.webView === webView,
+              message.frameInfo.isMainFrame else {
+            return
+        }
+        onRawMessage?(message.body)
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.cancel)
+            return
+        }
+        guard webView === self.webView,
+              navigationAction.targetFrame?.isMainFrame == true,
+              let urlStr = navigationAction.request.url?.absoluteString else {
+            decisionHandler(.cancel)
+            return
+        }
+        if allowInitialLoad && navigationAction.navigationType == .other && urlStr == "about:blank" {
+            allowInitialLoad = false
+            decisionHandler(.allow)
+            return
+        }
+        if urlStr.hasPrefix("about:blank#") {
+            decisionHandler(.allow)
+            return
+        }
+        decisionHandler(.cancel)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        guard webView === self.webView,
+              navigationResponse.isForMainFrame,
+              navigationResponse.canShowMIMEType,
+              let urlStr = navigationResponse.response.url?.absoluteString,
+              (urlStr == "about:blank" || urlStr.hasPrefix("about:blank#")) else {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        allowInitialLoad = false
+        if navigation === initialNavigation {
+            initialNavigation = nil
+        }
+        isWebLoaded = true
+        syncPinIfLoaded()
+        flushPendingStateIfPossible()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard navigation === initialNavigation else { return }
+        allowInitialLoad = false
+        initialNavigation = nil
+        isWebLoaded = false
+        loadFailed = true
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard navigation === initialNavigation else { return }
+        allowInitialLoad = false
+        initialNavigation = nil
+        isWebLoaded = false
+        loadFailed = true
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        isWebLoaded = false
+        hasStartedLoad = false
+        if isShown {
+            loadHTML()
+        }
+    }
+
+    // MARK: - WKUIDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping ([URL]?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        completionHandler()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        completionHandler(false)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 
@@ -3108,9 +3712,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var refreshItem: NSMenuItem?
     private var togglePauseItem: NSMenuItem?
     private var sidePanel: SidePanel?
+    private var botQuickPanel: BotQuickPanel?
+    private var lastBotStateJSON: String?
+    private var pendingBotCommandJSONs: [String] = []
     private var localKeyMonitor: Any?
     private var localMouseMonitor: Any?
     private var globalMouseMonitor: Any?
+    private var globalEscapeMonitor: Any?
+    private var botCloseTimer: Timer?
 
     private var allowInitialLoad = false
     private var initialNavigation: WKNavigation?
@@ -3162,20 +3771,29 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
         if !isSelfTest {
             setupStatusItem()
-            sidePanel = SidePanel(
+            let panel = SidePanel(
                 resourceURL: resourceURL,
                 headless: false,
                 onAction: { [weak self] action in self?.handleNativeUIAction(action) },
                 onLayerChanged: { [weak self] in
                     guard let self = self, !self.isTerminating else { return }
+                    self.repositionBotQuickIfShown()
                     self.refreshStatusUI()
                 }
             )
+            wireSidePanelBotCallbacks(panel)
+            sidePanel = panel
             installDismissMonitors()
             NotificationCenter.default.addObserver(
                 self,
                 selector: #selector(handleScreenChange),
                 name: NSApplication.didChangeScreenParametersNotification,
+                object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleAppDidResignActive),
+                name: NSApplication.didResignActiveNotification,
                 object: nil
             )
             NSWorkspace.shared.notificationCenter.addObserver(
@@ -3226,6 +3844,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         removeDismissMonitors()
+        teardownBotQuick()
         sidePanel?.hidePanel()
         if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)
@@ -3238,6 +3857,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === mainWindow {
             hideMainWindow()
+            return false
+        }
+        if let quick = botQuickPanel, sender === quick {
+            hideBotQuick()
             return false
         }
         return true
@@ -3472,22 +4095,44 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private func installDismissMonitors() {
         guard !isSelfTest else { return }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53, self?.sidePanel?.handleEscape() == true {
-                return nil
+            if event.keyCode == 53 {
+                if let quick = self?.botQuickPanel, quick.isShown {
+                    self?.hideBotQuick()
+                    return nil
+                }
+                if self?.sidePanel?.handleEscape() == true {
+                    return nil
+                }
             }
             return event
         }
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            guard let panel = self?.sidePanel, panel.activeSlot != nil else { return event }
-            if event.window !== panel && event.window !== panel.peekWindow {
-                panel.dismissPeek()
+            if let panel = self?.sidePanel, panel.activeSlot != nil {
+                if event.window !== panel && event.window !== panel.peekWindow {
+                    panel.dismissPeek()
+                }
+            }
+            if let quick = self?.botQuickPanel, quick.isShown, !quick.isPinned {
+                if let win = event.window,
+                   (win === self?.mainWindow || win === self?.sidePanel?.peekWindow) {
+                    self?.hideBotQuick()
+                }
             }
             return event
         }
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard let panel = self?.sidePanel, panel.activeSlot != nil else { return }
-            if !panel.containsScreenPoint(NSEvent.mouseLocation) {
-                panel.dismissPeek()
+            let loc = NSEvent.mouseLocation
+            if let panel = self?.sidePanel, panel.activeSlot != nil {
+                if !panel.containsScreenPoint(loc) {
+                    panel.dismissPeek()
+                }
+            }
+            if let quick = self?.botQuickPanel, quick.isShown, !quick.isPinned {
+                let inQuick = quick.frame.contains(loc)
+                let inRail = (self?.sidePanel?.isPanelVisible == true) && (self?.sidePanel?.frame.contains(loc) == true)
+                if !inQuick && !inRail {
+                    self?.hideBotQuick()
+                }
             }
         }
     }
@@ -3495,6 +4140,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private func removeDismissMonitors() {
         if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
         if let m = localMouseMonitor { NSEvent.removeMonitor(m); localMouseMonitor = nil }
+        if let m = globalEscapeMonitor { NSEvent.removeMonitor(m); globalEscapeMonitor = nil }
         if let m = globalMouseMonitor { NSEvent.removeMonitor(m); globalMouseMonitor = nil }
     }
 
@@ -3572,6 +4218,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         webLoadFailed = true
         isWebReady = false
         pendingAction = nil
+        pendingBotCommandJSONs.removeAll()
         if isSelfTest {
             finishSelfTest(success: false, message: reason)
         } else if !isPauseExiting && !allowImmediateTerminate {
@@ -3713,6 +4360,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func showMainWindow() {
         guard !isSelfTest, mainWindow != nil else { return }
+        if let quick = botQuickPanel, quick.isShown, !quick.isPinned {
+            hideBotQuick()
+        }
         hideMainWindowAfterExitFullScreen = false
         #if BEAVER_TESTING
         if testHooks.headless {
@@ -3735,11 +4385,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     @objc private func handleScreenChange() {
         sidePanel?.handleScreenParametersChanged()
+        repositionBotQuickIfShown()
         ensureMainWindowOnScreen()
     }
 
     @objc private func handleActiveSpaceChange() {
         sidePanel?.handleActiveSpaceChanged()
+        repositionBotQuickIfShown()
+    }
+
+    @objc private func handleAppDidResignActive() {
+        scheduleBotClose()
     }
 
     @objc private func openMainWindowMenu() {
@@ -3798,7 +4454,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func handleNativeUIAction(_ action: NativeAction) {
         switch action {
-        case .home, .tasks, .setup, .lead, .work, .review, .quota, .expiry, .rules, .smart:
+        case .home, .tasks, .setup, .lead, .work, .review, .bot, .quota, .expiry, .rules, .smart:
             showMainWindow()
             callNativeAction(action)
         case .pause, .refresh:
@@ -3807,6 +4463,279 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             requestQuit()
         }
     }
+
+    // MARK: - Bot Quick Window & Bridge
+
+    private func wireSidePanelBotCallbacks(_ panel: SidePanel) {
+        panel.botQuickPinned = { [weak self] in self?.botQuickPanel?.isPinned == true }
+        panel.onBotHoverChanged = { [weak self] inside in
+            guard let self else { return }
+            if inside {
+                self.botCloseTimer?.invalidate()
+                if self.botQuickPanel?.isShown != true { self.openBotQuick(pinned: false) }
+            } else {
+                self.scheduleBotClose()
+            }
+        }
+        panel.onToggleBotQuick = { [weak self] in
+            self?.toggleBotQuick()
+        }
+        panel.onDismissBotQuick = { [weak self] in
+            self?.hideBotQuick()
+        }
+        panel.onGeometryChanged = { [weak self] in
+            self?.repositionBotQuickIfShown()
+        }
+    }
+
+    private func isBotQuickHeadless() -> Bool {
+        #if BEAVER_TESTING
+        return isSelfTest || testHooks.headless
+        #else
+        return isSelfTest
+        #endif
+    }
+
+    private func ensureBotQuickPanel() -> BotQuickPanel {
+        if let existing = botQuickPanel {
+            return existing
+        }
+        let headless = isBotQuickHeadless()
+        let quick = BotQuickPanel(resourceURL: resourceURL, headless: headless, captureTestErrors: isSelfTest)
+        quick.delegate = self
+        quick.onRawMessage = { [weak self] raw in
+            _ = self?.handleBotQuickRawBody(raw)
+        }
+        quick.onShownChanged = { [weak self] shown in
+            guard let self else { return }
+            self.sidePanel?.setBotQuickOpen(shown)
+            if let monitor = self.globalEscapeMonitor {
+                NSEvent.removeMonitor(monitor)
+                self.globalEscapeMonitor = nil
+            }
+            if shown && !headless {
+                self.globalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    if event.keyCode == 53 { self?.hideBotQuick() }
+                }
+            }
+        }
+        quick.containerView.onHoverChanged = { [weak self] inside in
+            if inside { self?.botCloseTimer?.invalidate() } else { self?.scheduleBotClose() }
+        }
+        botQuickPanel = quick
+        return quick
+    }
+
+    private func currentBotQuickPlacement() -> (edge: DockEdge, anchor: NSRect, rail: NSRect, railWinNum: Int, railFloating: Bool, visible: NSRect) {
+        if let panel = sidePanel, panel.isPanelVisible {
+            let visible = panel.effectiveVisibleFrame().visible
+            let anchor = panel.botButtonAnchorRect()
+            let winNum = isBotQuickHeadless() ? 0 : panel.windowNumber
+            return (panel.currentEdge, anchor, panel.frame, winNum, panel.isEffectivelyFloating, visible)
+        }
+        let visible = WindowGeometry.initialVisibleFrame() ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let size = SidePanel.compactVerticalSize
+        let rail = NSRect(
+            x: visible.maxX - 10 - size.width,
+            y: visible.midY - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
+        return (.right, rail, rail, 0, true, visible)
+    }
+
+    private func openBotQuick(pinned: Bool = true) {
+        guard !isTerminating else { return }
+        sidePanel?.dismissPeek()
+        botCloseTimer?.invalidate()
+        let quick = ensureBotQuickPanel()
+        quick.setPinned(pinned)
+        let p = currentBotQuickPlacement()
+        sidePanel?.setBotQuickOpen(true)
+        quick.showPanel(
+            edge: p.edge,
+            anchorRect: p.anchor,
+            railFrame: p.rail,
+            railWindowNumber: p.railWinNum,
+            railIsFloating: p.railFloating,
+            visibleFrame: p.visible
+        )
+        // Always ask the owning view for the current selection on reopen.
+        requestBotSyncFromMain()
+    }
+
+    private func toggleBotQuick() {
+        if let quick = botQuickPanel, quick.isShown {
+            if quick.isPinned {
+                hideBotQuick()
+            } else {
+                botCloseTimer?.invalidate()
+                quick.setPinned(true)
+            }
+        } else {
+            openBotQuick()
+        }
+    }
+
+    private func scheduleBotClose() {
+        botCloseTimer?.invalidate()
+        guard let quick = botQuickPanel, quick.isShown, !quick.isPinned else { return }
+        botCloseTimer = Timer.scheduledTimer(withTimeInterval: 0.30, repeats: false) { [weak self] _ in
+            guard let self, let quick = self.botQuickPanel, quick.isShown, !quick.isPinned else { return }
+            let point = NSEvent.mouseLocation
+            if quick.frame.contains(point) { return }
+            if let rail = self.sidePanel, rail.isPanelVisible, rail.botButtonAnchorRect().contains(point) { return }
+            self.hideBotQuick()
+        }
+    }
+
+    private func hideBotQuick() {
+        botCloseTimer?.invalidate()
+        botQuickPanel?.hidePanel()
+        sidePanel?.setBotQuickOpen(false)
+    }
+
+    private func repositionBotQuickIfShown() {
+        guard let quick = botQuickPanel, quick.isShown else { return }
+        let p = currentBotQuickPlacement()
+        quick.repositionIfShown(
+            edge: p.edge,
+            anchorRect: p.anchor,
+            railFrame: p.rail,
+            railWindowNumber: p.railWinNum,
+            railIsFloating: p.railFloating,
+            visibleFrame: p.visible
+        )
+    }
+
+    private func teardownBotQuick() {
+        botQuickPanel?.teardown()
+        botQuickPanel = nil
+        sidePanel?.setBotQuickOpen(false)
+    }
+
+    private func requestBotSyncFromMain() {
+        if let syncJSON = BotQuickMessage(action: .sync, value: nil).serializedCommandJSON() {
+            sendBotCommandToMain(json: syncJSON, isSync: true)
+        }
+    }
+
+    @discardableResult
+    private func handleBotQuickRawBody(_ rawBody: Any) -> Bool {
+        guard let msg = BotQuickMessage.parse(body: rawBody) else {
+            return false
+        }
+        handleBotQuickMessage(msg)
+        return true
+    }
+
+    private func handleBotQuickMessage(_ msg: BotQuickMessage) {
+        switch msg.action {
+        case .sync:
+            if let json = msg.serializedCommandJSON() {
+                sendBotCommandToMain(json: json, isSync: true)
+            }
+        case .chat, .toggle, .mode, .target:
+            if let json = msg.serializedCommandJSON() {
+                sendBotCommandToMain(json: json)
+            }
+        case .save, .off:
+            if let json = msg.serializedCommandJSON() {
+                sendBotCommandToMain(json: json)
+            }
+            if botQuickPanel?.isPinned != true {
+                hideBotQuick()
+            }
+        case .panel:
+            hideBotQuick()
+            handleNativeUIAction(.bot)
+        case .close:
+            hideBotQuick()
+        case .pin:
+            botQuickPanel?.setPinned(msg.value == "1")
+            scheduleBotClose()
+        case .resize:
+            guard let quick = botQuickPanel, let value = msg.value, let height = Int(value),
+                  quick.requestedHeight != CGFloat(height) else { return }
+            quick.requestedHeight = CGFloat(height)
+            repositionBotQuickIfShown()
+        }
+    }
+
+    private func sendBotCommandToMain(json: String, isSync: Bool = false) {
+        let invoke = { [weak self] in
+            guard let self = self else { return }
+            if !self.isWebReady {
+                if isSync {
+                    self.pendingBotCommandJSONs.removeAll(where: { $0 == json })
+                }
+                if self.pendingBotCommandJSONs.count < 32 {
+                    self.pendingBotCommandJSONs.append(json)
+                }
+                return
+            }
+            self.dispatchBotCommandJSON(json, retryOnMissingFn: isSync ? 1 : 0)
+        }
+        if Thread.isMainThread {
+            invoke()
+        } else {
+            DispatchQueue.main.async(execute: invoke)
+        }
+    }
+
+    private func flushPendingBotCommands() {
+        guard isWebReady else { return }
+        if botQuickPanel?.isShown == true && pendingBotCommandJSONs.isEmpty {
+            requestBotSyncFromMain()
+            return
+        }
+        let queued = pendingBotCommandJSONs
+        pendingBotCommandJSONs.removeAll()
+        let syncJSON = BotQuickMessage(action: .sync, value: nil).serializedCommandJSON()
+        for item in queued {
+            dispatchBotCommandJSON(item, retryOnMissingFn: item == syncJSON ? 1 : 0)
+        }
+    }
+
+    private func dispatchBotCommandJSON(_ json: String, retryOnMissingFn: Int) {
+        #if BEAVER_TESTING
+        if let hook = testHooks.onBotCommandJSON {
+            hook(json)
+            if testHooks.headless { return }
+        } else if testHooks.headless {
+            return
+        }
+        #endif
+        guard let wv = webView else { return }
+        wv.callAsyncJavaScript(
+            "if (typeof window.botCommand === 'function') { window.botCommand(JSON.parse(json)); return true; } return false;",
+            arguments: ["json": json],
+            in: nil,
+            in: .page
+        ) { [weak self] result in
+            guard retryOnMissingFn > 0 else { return }
+            let handled: Bool
+            if case .success(let val) = result {
+                handled = extractBool(val) == true
+            } else {
+                handled = false
+            }
+            if !handled {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    guard let self = self, self.isWebReady, !self.isTerminating else { return }
+                    self.dispatchBotCommandJSON(json, retryOnMissingFn: retryOnMissingFn - 1)
+                }
+            }
+        }
+    }
+
+    #if BEAVER_TESTING
+    var botQuickForTest: BotQuickPanel? { botQuickPanel }
+    func triggerOpenBotQuickForTest() { openBotQuick(pinned: false) }
+    func triggerToggleBotQuickForTest() { toggleBotQuick() }
+    @discardableResult
+    func triggerBotQuickMessageForTest(_ rawBody: Any) -> Bool { handleBotQuickRawBody(rawBody) }
+    #endif
 
     private func requestQuit() {
         if allowImmediateTerminate || isSelfTest {
@@ -3817,6 +4746,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             return
         }
         sidePanel?.dismissPeek()
+        hideBotQuick()
         if webLoadFailed || !isWebReady || webQuitLocked {
             pauseAndTerminate()
             return
@@ -3906,6 +4836,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             if self.isPauseExiting || self.allowImmediateTerminate { return }
             self.isPauseExiting = true
             self.sidePanel?.dismissPeek()
+            self.hideBotQuick()
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, !self.isSelfTest else { return }
                 if self.allowImmediateTerminate { return }
@@ -4151,6 +5082,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             }
             snapshot.loaded = true
             isWebReady = true
+            flushPendingBotCommands()
             if !isSelfTest {
                 refreshStatusUI()
                 if let pending = pendingAction {
@@ -4160,6 +5092,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             } else {
                 startSelfTestChecksIfNeeded()
             }
+        case "botState":
+            guard let stateJSON = serializeBotStateJSON(payload["state"]) else { return }
+            lastBotStateJSON = stateJSON
+            #if BEAVER_TESTING
+            testHooks.onBotSyncJSON?(stateJSON)
+            #endif
+            botQuickPanel?.deliverBotState(json: stateJSON)
+        case "botQuick":
+            openBotQuick()
         case "status":
             if let paused = extractBool(payload["paused"]) {
                 isPaused = paused
@@ -4744,8 +5685,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             resourceURL: resourceURL,
             headless: true,
             onAction: { action in lastAction = action },
-            onLayerChanged: { [weak self] in self?.refreshStatusUI() }
+            onLayerChanged: { [weak self] in
+                self?.repositionBotQuickIfShown()
+                self?.refreshStatusUI()
+            }
         )
+        wireSidePanelBotCallbacks(panel)
+        hideBotQuick()
         sidePanel = panel
 
         let statusMenu = makeStatusMenu()
@@ -4840,7 +5786,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             && !panel.isShowingPaused
             && panel.badgeText == "3"
 
-        let expectedOrder = ["grip", "brand", "lead", "work", "review", "separator", "tasks", "quota", "settings"]
+        let expectedOrder = ["grip", "brand", "lead", "work", "review", "bot", "separator", "tasks", "quota", "settings"]
         let orderOk = panel.arrangedItemIds == expectedOrder
 
         toggleSidePanelMenu()
@@ -4860,29 +5806,44 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
 
         let leftRect = panel.dock(to: .left, animated: false)
-        let leftOk = leftRect.size == SidePanel.compactVerticalSize && abs(leftRect.minX - vis.minX) <= tol
+        let leftOk = leftRect.size == SidePanel.compactVerticalSize && abs(leftRect.minX - vis.minX) <= tol && panel.allArrangedItemsFitBounds()
         let topRect = panel.dock(to: .top, animated: false)
-        let topOk = topRect.size == SidePanel.compactHorizontalSize && abs(vis.maxY - topRect.maxY) <= tol
+        let topOk = topRect.size == SidePanel.compactHorizontalSize && abs(vis.maxY - topRect.maxY) <= tol && panel.allArrangedItemsFitBounds()
         let bottomRect = panel.dock(to: .bottom, animated: false)
-        let bottomOk = bottomRect.size == SidePanel.compactHorizontalSize && abs(bottomRect.minY - vis.minY) <= tol
+        let bottomOk = bottomRect.size == SidePanel.compactHorizontalSize && abs(bottomRect.minY - vis.minY) <= tol && panel.allArrangedItemsFitBounds()
         let rightRect = panel.dock(to: .right, animated: false)
-        let rightOk = rightRect.size == SidePanel.compactVerticalSize && abs(vis.maxX - rightRect.maxX) <= tol
+        let rightOk = rightRect.size == SidePanel.compactVerticalSize && abs(vis.maxX - rightRect.maxX) <= tol && panel.allArrangedItemsFitBounds()
+        let compactSizesOk = SidePanel.compactVerticalSize.width == 54 && SidePanel.compactVerticalSize.height == 350
+            && SidePanel.compactHorizontalSize.width == 350 && SidePanel.compactHorizontalSize.height == 54
         let edgesCount = [leftOk, topOk, bottomOk, rightOk].filter { $0 }.count
 
         toggleCompactMenu()
         let expandedVertOk = !panel.isCompact && toggleCompactItem?.title == "收起侧栏"
-            && panel.frame.size == NSSize(width: 142, height: 310)
+            && panel.frame.width > SidePanel.compactVerticalSize.width
+            && panel.frame.height >= SidePanel.compactVerticalSize.height
             && rectFits(panel.frame, in: vis)
+            && panel.allArrangedItemsFitBounds()
+            && panel.roleExpandedTexts.count == 6
             && panel.roleExpandedTexts.contains(where: { $0.contains("Codex") })
+        let expLeftRect = panel.dock(to: .left, animated: false)
+        let expandedLeftOk = expLeftRect.width > SidePanel.compactVerticalSize.width
+            && rectFits(expLeftRect, in: vis)
+            && panel.allArrangedItemsFitBounds()
         let expTopRect = panel.dock(to: .top, animated: false)
-        let expandedHorizOk = expTopRect.size == NSSize(width: 468, height: 54)
+        let expandedHorizOk = expTopRect.width > SidePanel.compactHorizontalSize.width
+            && expTopRect.height == SidePanel.compactHorizontalSize.height
             && expTopRect.width > expTopRect.height
             && rectFits(expTopRect, in: vis)
+            && panel.allArrangedItemsFitBounds()
+        let expBottomRect = panel.dock(to: .bottom, animated: false)
+        let expandedBottomOk = expBottomRect.width > SidePanel.compactHorizontalSize.width
+            && rectFits(expBottomRect, in: vis)
+            && panel.allArrangedItemsFitBounds()
         panel.dock(to: .right, animated: false)
         panel.triggerGripClickForSelfTest()
         let gripCollapsedOk = panel.isCompact && panel.frame.size == SidePanel.compactVerticalSize
             && toggleCompactItem?.title == "展开侧栏"
-        let compactOk = expandedVertOk && expandedHorizOk && gripCollapsedOk
+        let compactOk = compactSizesOk && expandedVertOk && expandedLeftOk && expandedHorizOk && expandedBottomOk && gripCollapsedOk
 
         panel.hoverSlot(.lead)
         let hoverLead = panel.activeSlot == .lead && panel.pinnedSlot == nil
@@ -5017,10 +5978,424 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
         let menuSummary = "items=\(titles.count)[\(titles.joined(separator: "|"))],icon=\(iconReady),closeKeepsMenu=\(closeKeepsMenu),actions=\(actionStringsOk)"
         let railSummary = "brown=\(brown),order=\(orderOk),edges=\(edgesCount)/4(realScreen=\(screenInfo.isReal)),compact=\(compactOk),counts=\(pyCountsOk && nativeCountsOk),roles=\(leadActionOk && workOk && reviewOk),hover=\(hoverLead && hoverTasks),quota=\(quotaOk),pin=\(pinSettings),settings=\(settingsNoPause && settingsHasControls && reduceMotionToggled),redExit=\(redExitVisible),redExitAction=\(redExitClicked),pinBlocksHover=\(pinBlocksHover),esc=\(escOk),reclick=\(reclickUnpins),showHide=\(shown && hidden),hideClosesPeek=\(hideClosesPeek),pauseUi=\(pausedUi && runningUi),layer=\(layerToggle),headless=true"
-        finishSelfTest(
-            success: menuOk && railOk && iconReady,
-            message: "python=ok(\(pyInfo)) · pages=\(pageInfo) · hook=\(hookName) · menu=\(menuOk ? "ok" : "fail")(\(menuSummary)) · rail=\(railOk ? "ok" : "fail")(\(railSummary))"
-        )
+        let baseOk = menuOk && railOk && iconReady
+        let baseMessage = "python=ok(\(pyInfo)) · pages=\(pageInfo) · hook=\(hookName) · menu=\(menuOk ? "ok" : "fail")(\(menuSummary)) · rail=\(railOk ? "ok" : "fail")(\(railSummary))"
+        runBotQuickSelfTest(panel: panel, vis: vis, baseOk: baseOk, baseMessage: baseMessage)
+    }
+
+    private func runBotQuickSelfTest(panel: SidePanel, vis: NSRect, baseOk: Bool, baseMessage: String) {
+        guard !selfTestFinished else { return }
+        selfTestStage = "verifying bot quick panel and protocol"
+
+        func rectFits(_ inner: NSRect, in outer: NSRect) -> Bool {
+            inner.minX >= outer.minX - 0.5 && inner.minY >= outer.minY - 0.5
+                && inner.maxX <= outer.maxX + 0.5 && inner.maxY <= outer.maxY + 0.5
+                && inner.width > 0 && inner.height > 0
+        }
+
+        let nonRoleOk = PeekSlot.allCases.count == 6
+            && snapshot.roleNames.count == 3
+            && snapshot.roleTags.count == 3
+            && NativeAction.bot.rawValue == "bot"
+
+        let validSamples: [(String, BotQuickAction, String?)] = [
+            (#"{"action":"resize","value":"150"}"#, .resize, "150"),
+            (#"{"action":"resize","value":"540"}"#, .resize, "540"),
+            ("{\"action\":\"sync\"}", .sync, nil),
+            ("{\"action\":\"toggle\",\"value\":\"1\"}", .toggle, "1"),
+            ("{\"action\":\"mode\",\"value\":\"a'b\\\"\\\\c\"}", .mode, "a'b\"\\c"),
+            ("{\"action\":\"target\",\"value\":\"codex\"}", .target, "codex"),
+            ("{\"action\":\"save\"}", .save, nil),
+            ("{\"action\":\"off\"}", .off, nil),
+            ("{\"action\":\"panel\"}", .panel, nil),
+            ("{\"action\":\"close\"}", .close, nil),
+            ("{\"action\":\"pin\",\"value\":\"1\"}", .pin, "1"),
+            ("{\"action\":\"pin\",\"value\":\"0\"}", .pin, "0"),
+        ]
+        let validParseOk = validSamples.allSatisfy { raw, act, val in
+            guard let parsed = BotQuickMessage.parse(body: raw),
+                  parsed.action == act,
+                  parsed.value == val else {
+                return false
+            }
+            if act == .mode {
+                guard let out = parsed.serializedCommandJSON(),
+                      let reparsed = BotQuickMessage.parse(body: out) else { return false }
+                return reparsed == parsed
+            }
+            return true
+        }
+        let invalidSamples: [Any] = [
+            #"{"action":"resize","value":"149"}"#,
+            #"{"action":"resize","value":"541"}"#,
+            #"{"action":"resize","value":"197.0"}"#,
+            #"{"action":"resize","value":197}"#,
+            #"{"action":"resize"}"#,
+            123,
+            ["action": "sync"],
+            "{broken",
+            "{\"action\":\"state\"}",
+            "{\"action\":\"exec\"}",
+            "{\"action\":\"mode\",\"value\":42}",
+            "{\"action\":\"target\",\"value\":[]}",
+            "{\"action\":\"pin\"}",
+            "{\"action\":\"pin\",\"value\":\"2\"}",
+        ]
+        let invalidRejectOk = invalidSamples.allSatisfy { BotQuickMessage.parse(body: $0) == nil }
+        let stateGuardOk = serializeBotStateJSON(["on": NSNumber(value: true), "items": ["x"]]) != nil
+            && serializeBotStateJSON("{\"on\":true}") == nil
+            && serializeBotStateJSON([1, 2]) == nil
+            && serializeBotStateJSON(NSNull()) == nil
+            && serializeBotStateJSON(nil) == nil
+        let whitelistOk = validParseOk && invalidRejectOk && stateGuardOk
+
+        hideBotQuick()
+        panel.showAndScheduleFade()
+        panel.dock(to: .right, animated: false)
+        panel.triggerBotHoverForSelfTest(true)
+        let hoverOpens = panel.activeSlot == nil && botQuickPanel?.isShown == true
+            && botQuickPanel?.isPinned == false && botQuickPanel?.canBecomeKey == false
+            && botQuickPanel?.requestedHeight == 197
+        panel.triggerBotHoverForSelfTest(false)
+        let closeScheduled = botCloseTimer?.isValid == true
+        botQuickPanel?.containerView.onHoverChanged?(true)
+        let cardKeepsOpen = closeScheduled && botCloseTimer?.isValid == false && panel.isBotQuickOpen
+        let resized = handleBotQuickRawBody(#"{"action":"resize","value":"540"}"#)
+            && botQuickPanel?.frame.height == min(540, max(1, vis.height - 16))
+            && handleBotQuickRawBody(#"{"action":"resize","value":"197"}"#)
+        panel.triggerBotClickForSelfTest()
+        let clickPins = botQuickPanel?.isShown == true && botQuickPanel?.isPinned == true
+        panel.triggerBotClickForSelfTest()
+        let secondCloses = botQuickPanel?.isShown == false
+        panel.triggerBotHoverForSelfTest(true)
+        panel.hoverSlot(.lead)
+        let hoverSwitches = panel.activeSlot == .lead && !panel.isBotQuickOpen
+        panel.triggerBotHoverForSelfTest(true)
+        let escapeCloses = panel.isBotQuickOpen && panel.handleEscape() && !panel.isBotQuickOpen
+        panel.triggerBotHoverForSelfTest(false)
+
+        panel.clickSlot(.review)
+        let prePeekOpen = panel.activeSlot == .review && panel.pinnedSlot == .review
+        panel.triggerBotClickForSelfTest()
+        let botDismissesPeek = prePeekOpen
+            && botQuickPanel?.isShown == true
+            && panel.isBotQuickOpen
+            && panel.activeSlot == nil
+            && panel.pinnedSlot == nil
+
+        panel.hoverSlot(.lead)
+        let hoverBlockedWhileBotOpen = botQuickPanel?.isShown == true && panel.activeSlot == nil
+
+        var botEdgesOk = true
+        for edge in [DockEdge.right, .left, .top, .bottom] {
+            let rRect = panel.dock(to: edge, animated: false)
+            guard let qRect = botQuickPanel?.frame else {
+                botEdgesOk = false
+                break
+            }
+            if !rectFits(qRect, in: vis) {
+                botEdgesOk = false
+            }
+            if vis.width >= 460 && vis.height >= 640 && !rRect.intersection(qRect).isEmpty {
+                botEdgesOk = false
+            }
+        }
+
+        panel.clickSlot(.lead)
+        let slotClickDismissesBot = botQuickPanel?.isShown != true
+            && !panel.isBotQuickOpen
+            && panel.activeSlot == .lead
+        handleNativeMessage(["op": "native", "action": "botQuick"])
+        let nativeBotQuickOpens = botQuickPanel?.isShown == true && botQuickPanel?.isPinned == true
+            && panel.isBotQuickOpen
+            && panel.activeSlot == nil
+        panel.triggerBotClickForSelfTest()
+        let reclickClosesBot = botQuickPanel?.isShown != true && !panel.isBotQuickOpen
+        panel.triggerBotClickForSelfTest()
+        panel.hidePanel()
+        let hideRailClosesBot = botQuickPanel?.isShown != true && !panel.isBotQuickOpen
+
+        let uiOk = nonRoleOk && hoverOpens && cardKeepsOpen && resized && clickPins && secondCloses && hoverSwitches
+            && escapeCloses && botDismissesPeek && hoverBlockedWhileBotOpen
+            && botEdgesOk && slotClickDismissesBot && nativeBotQuickOpens && reclickClosesBot && hideRailClosesBot
+
+        let quick = ensureBotQuickPanel()
+        quick.ensureLoadedIfNeeded()
+        let isolatedController = quick.webView.configuration.userContentController !== webView.configuration.userContentController
+
+        func waitForQuickLoaded(_ attemptsLeft: Int) {
+            guard !self.selfTestFinished else { return }
+            if quick.isWebLoaded {
+                self.executeBotQuickBridgeChecks(
+                    panel: panel,
+                    quick: quick,
+                    isolatedController: isolatedController,
+                    whitelistOk: whitelistOk,
+                    uiOk: uiOk,
+                    baseOk: baseOk,
+                    baseMessage: baseMessage
+                )
+                return
+            }
+            if attemptsLeft <= 0 {
+                self.finishSelfTest(success: false, message: "\(baseMessage) · bot=fail(quickWebViewLoadTimeout)")
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                waitForQuickLoaded(attemptsLeft - 1)
+            }
+        }
+        waitForQuickLoaded(60)
+    }
+
+    private func executeBotQuickBridgeChecks(
+        panel: SidePanel,
+        quick: BotQuickPanel,
+        isolatedController: Bool,
+        whitelistOk: Bool,
+        uiOk: Bool,
+        baseOk: Bool,
+        baseMessage: String
+    ) {
+        let strictBot = CommandLine.arguments.contains("--bot-test")
+        let botIconReady = makeStatusBarImage(from: resourceURL?.appendingPathComponent("Bot.png")) != nil
+        let botHtmlLoaded = quick.loadedRealHTML && !quick.loadFailed
+
+        let runSpyRoundTrip: (Bool) -> Void = { [weak self] strictLiveOk in
+            guard let self = self, !self.selfTestFinished else { return }
+            let setupMainSpy = """
+            window.__botSelfTestOrigCmd = window.botCommand;
+            window.__botSelfTestOrigNative = window.nativeAction;
+            window.__botSelfTestCmds = [];
+            window.__botSelfTestPanelHits = 0;
+            window.botCommand = (cmd) => { window.__botSelfTestCmds.push(cmd); };
+            window.nativeAction = (act) => {
+                if (act === 'bot') { window.__botSelfTestPanelHits += 1; return; }
+                if (typeof window.__botSelfTestOrigNative === 'function') return window.__botSelfTestOrigNative(act);
+            };
+            return true;
+            """
+            self.webView.callAsyncJavaScript(setupMainSpy, arguments: [:], in: nil, in: .page) { mainSetupRes in
+                guard !self.selfTestFinished else { return }
+                if case .failure(let err) = mainSetupRes {
+                    self.finishSelfTest(success: false, message: "\(baseMessage) · bot=fail(mainSpy:\(formatJSError(err)))")
+                    return
+                }
+                let setupQuickSpy = """
+                window.__botSelfTestOrigSync = window.botSync;
+                window.__botSelfTestStates = [];
+                window.botSync = (st) => { window.__botSelfTestStates.push(st); };
+                const hasHandler = !!(window.webkit && window.webkit.messageHandlers && typeof window.webkit.messageHandlers.botQuick?.postMessage === 'function');
+                const noBeaver = !(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.beaver);
+                let popupBlocked = false;
+                try { popupBlocked = (window.open('https://example.com') === null); } catch (_) { popupBlocked = true; }
+                const errs = Array.isArray(window.__botQuickTestErrors) ? window.__botQuickTestErrors.slice(0, 5) : [];
+                return { hasHandler, noBeaver, popupBlocked, errs };
+                """
+                quick.webView.callAsyncJavaScript(setupQuickSpy, arguments: [:], in: nil, in: .page) { quickSetupRes in
+                    guard !self.selfTestFinished else { return }
+                    guard case .success(let qVal) = quickSetupRes,
+                          let qInfo = qVal as? [String: Any] else {
+                        self.finishSelfTest(success: false, message: "\(baseMessage) · bot=fail(quickSpySetup)")
+                        return
+                    }
+                    let hasHandler = extractBool(qInfo["hasHandler"]) == true
+                    let noBeaver = extractBool(qInfo["noBeaver"]) == true
+                    let popupBlocked = extractBool(qInfo["popupBlocked"]) == true
+                    let quickErrs = (qInfo["errs"] as? [String]) ?? []
+
+                    // 1) Deferred sync before main webView is ready
+                    self.hideBotQuick()
+                    self.pendingBotCommandJSONs.removeAll()
+                    self.isWebReady = false
+                    self.openBotQuick(pinned: false)
+                    let queuedWhileUnready = self.pendingBotCommandJSONs.count == 1
+                    self.isWebReady = true
+                    self.flushPendingBotCommands()
+
+                    // 2) Main -> Quick botState forwarding (reject non-object string, forward object)
+                    self.handleNativeMessage(["op": "native", "action": "botState", "state": "invalid"])
+                    self.handleNativeMessage([
+                        "op": "native",
+                        "action": "botState",
+                        "state": ["probe": "ok", "flag": NSNumber(value: true)],
+                    ])
+
+                    // 3) Quick -> Main messages: toggle/mode/target keep open; pin=1 keeps open on save
+                    let step1Script = """
+                    const post = (o) => window.webkit.messageHandlers.botQuick.postMessage(JSON.stringify(o));
+                    post({ action: 'resize', value: '197' });
+                    post({ action: 'toggle', value: '1' });
+                    post({ action: 'mode', value: "m'1\\"\\\\z" });
+                    post({ action: 'target', value: 'codex' });
+                    post({ action: 'rpc', value: 'blocked' });
+                    post({ action: 'mode', value: 99 });
+                    post({ action: 'pin', value: '1' });
+                    post({ action: 'save', value: 's1' });
+                    await new Promise(r => setTimeout(r, 45));
+                    return true;
+                    """
+                    quick.webView.callAsyncJavaScript(step1Script, arguments: [:], in: nil, in: .page) { _ in
+                        guard !self.selfTestFinished else { return }
+                        let stayedOpenOnModeAndPinnedSave = quick.isPinned && quick.isShown
+
+                        // 4) Unpin + off closes window
+                        let step2Script = """
+                        const post = (o) => window.webkit.messageHandlers.botQuick.postMessage(JSON.stringify(o));
+                        post({ action: 'pin', value: '0' });
+                        post({ action: 'off' });
+                        await new Promise(r => setTimeout(r, 45));
+                        return true;
+                        """
+                        quick.webView.callAsyncJavaScript(step2Script, arguments: [:], in: nil, in: .page) { _ in
+                            guard !self.selfTestFinished else { return }
+                            let closedOnUnpinnedOff = !quick.isPinned && !quick.isShown
+
+                            // 5) Repeat show triggers proactive sync; explicit close works even when pinned
+                            self.openBotQuick(pinned: false)
+                            let step3Script = """
+                            const post = (o) => window.webkit.messageHandlers.botQuick.postMessage(JSON.stringify(o));
+                            post({ action: 'pin', value: '1' });
+                            post({ action: 'close' });
+                            await new Promise(r => setTimeout(r, 45));
+                            return true;
+                            """
+                            quick.webView.callAsyncJavaScript(step3Script, arguments: [:], in: nil, in: .page) { _ in
+                                guard !self.selfTestFinished else { return }
+                                let explicitCloseOverridesPin = quick.isPinned && !quick.isShown
+                                quick.setPinned(false)
+
+                                // 6) Panel action closes quick window and calls nativeAction('bot')
+                                self.openBotQuick(pinned: false)
+                                let step4Script = """
+                                window.webkit.messageHandlers.botQuick.postMessage(JSON.stringify({ action: 'panel' }));
+                                await new Promise(r => setTimeout(r, 45));
+                                return true;
+                                """
+                                quick.webView.callAsyncJavaScript(step4Script, arguments: [:], in: nil, in: .page) { _ in
+                                    guard !self.selfTestFinished else { return }
+                                    let panelClosedQuick = !quick.isShown
+
+                                    let collectQuick = """
+                                    const states = window.__botSelfTestStates || [];
+                                    window.botSync = window.__botSelfTestOrigSync;
+                                    delete window.__botSelfTestOrigSync;
+                                    delete window.__botSelfTestStates;
+                                    return states;
+                                    """
+                                    quick.webView.callAsyncJavaScript(collectQuick, arguments: [:], in: nil, in: .page) { qStatesRes in
+                                        let collectMain = """
+                                        const out = {
+                                            cmds: window.__botSelfTestCmds || [],
+                                            panelHits: window.__botSelfTestPanelHits || 0
+                                        };
+                                        window.botCommand = window.__botSelfTestOrigCmd;
+                                        window.nativeAction = window.__botSelfTestOrigNative;
+                                        delete window.__botSelfTestOrigCmd;
+                                        delete window.__botSelfTestOrigNative;
+                                        delete window.__botSelfTestCmds;
+                                        delete window.__botSelfTestPanelHits;
+                                        return out;
+                                        """
+                                        self.webView.callAsyncJavaScript(collectMain, arguments: [:], in: nil, in: .page) { mOutRes in
+                                            guard !self.selfTestFinished else { return }
+                                            self.hideBotQuick()
+                                            self.lastBotStateJSON = nil
+                                            panel.hidePanel()
+
+                                            let states = (try? qStatesRes.get()) as? [[String: Any]] ?? []
+                                            let probes = states.filter { $0.keys.contains("probe") }
+                                            let stateFwdOk = probes.count == 1
+                                                && (probes[0]["probe"] as? String) == "ok"
+                                                && extractBool(probes[0]["flag"]) == true
+
+                                            let mDict = (try? mOutRes.get()) as? [String: Any] ?? [:]
+                                            let cmds = (mDict["cmds"] as? [[String: Any]]) ?? []
+                                            let panelHits = extractInt64(mDict["panelHits"]) ?? 0
+                                            let actions = cmds.compactMap { $0["action"] as? String }
+                                            let syncCount = actions.filter { $0 == "sync" }.count
+                                            let modeVal = cmds.first(where: { ($0["action"] as? String) == "mode" })?["value"] as? String
+                                            let targetVal = cmds.first(where: { ($0["action"] as? String) == "target" })?["value"] as? String
+                                            let saveVal = cmds.first(where: { ($0["action"] as? String) == "save" })?["value"] as? String
+                                            let hasOff = actions.contains("off")
+                                            let hasToggle = actions.contains("toggle")
+                                            let noForbiddenForwarded = !actions.contains("rpc")
+                                                && !actions.contains("resize")
+                                                && !actions.contains("pin")
+                                                && !actions.contains("close")
+                                                && !actions.contains("panel")
+                                                && cmds.filter({ ($0["action"] as? String) == "mode" }).count == 1
+
+                                            let cmdsOk = syncCount >= 3
+                                                && hasToggle
+                                                && modeVal == "m'1\"\\z"
+                                                && targetVal == "codex"
+                                                && saveVal == "s1"
+                                                && hasOff
+                                                && noForbiddenForwarded
+                                                && panelHits == 1
+
+                                            let isolationOk = isolatedController && hasHandler && noBeaver && popupBlocked && quickErrs.isEmpty
+                                            let lifecycleOk = queuedWhileUnready
+                                                && stayedOpenOnModeAndPinnedSave
+                                                && closedOnUnpinnedOff
+                                                && explicitCloseOverridesPin
+                                                && panelClosedQuick
+                                            let strictResourcesOk = !strictBot || (botIconReady && botHtmlLoaded && strictLiveOk)
+                                            let botOk = whitelistOk && uiOk && isolationOk && stateFwdOk && cmdsOk && lifecycleOk && strictResourcesOk
+
+                                            let botSummary = "ui=\(uiOk),whitelist=\(whitelistOk),isolation=\(isolationOk),stateFwd=\(stateFwdOk),cmds=\(cmdsOk)(syncs=\(syncCount)),lifecycle=\(lifecycleOk),icon=\(botIconReady),html=\(botHtmlLoaded ? "loaded" : "fallback"),strict=\(strictBot ? (strictResourcesOk ? "ok" : "fail") : "off")"
+                                            self.finishSelfTest(
+                                                success: baseOk && botOk,
+                                                message: "\(baseMessage) · bot=\(botOk ? "ok" : "fail")(\(botSummary))"
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !strictBot {
+            runSpyRoundTrip(true)
+            return
+        }
+
+        // Strict --bot-test mode: verify real integrated panel.html <-> bot-quick.html hooks before spy check
+        let checkMainHook = "return typeof window.botCommand === 'function';"
+        webView.callAsyncJavaScript(checkMainHook, arguments: [:], in: nil, in: .page) { [weak self] mRes in
+            guard let self = self, !self.selfTestFinished else { return }
+            let mainHasBotCommand = (try? mRes.get()).flatMap(extractBool) == true
+            let checkQuickHook = "return typeof window.botSync === 'function' && (!Array.isArray(window.__botQuickTestErrors) || window.__botQuickTestErrors.length === 0);"
+            quick.webView.callAsyncJavaScript(checkQuickHook, arguments: [:], in: nil, in: .page) { qRes in
+                guard !self.selfTestFinished else { return }
+                let quickHasBotSync = (try? qRes.get()).flatMap(extractBool) == true
+                guard mainHasBotCommand && quickHasBotSync else {
+                    runSpyRoundTrip(false)
+                    return
+                }
+                self.lastBotStateJSON = nil
+                self.openBotQuick(pinned: false)
+                func waitLiveState(_ left: Int) {
+                    guard !self.selfTestFinished else { return }
+                    if self.lastBotStateJSON != nil {
+                        runSpyRoundTrip(true)
+                        return
+                    }
+                    if left <= 0 {
+                        runSpyRoundTrip(false)
+                        return
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        waitLiveState(left - 1)
+                    }
+                }
+                waitLiveState(30)
+            }
+        }
     }
 
     private func finishSelfTest(success: Bool, message: String) {
@@ -5028,6 +6403,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         selfTestFinished = true
         selfTestTimer?.invalidate()
         selfTestTimer = nil
+        teardownBotQuick()
         terminateActiveProcess()
         if let token = selfTestActivity {
             ProcessInfo.processInfo.endActivity(token)
@@ -5058,7 +6434,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             decisionHandler(.cancel)
             return
         }
-        guard navigationAction.targetFrame?.isMainFrame == true,
+        guard webView === self.webView,
+              navigationAction.targetFrame?.isMainFrame == true,
               let urlStr = navigationAction.request.url?.absoluteString else {
             decisionHandler(.cancel)
             return
@@ -5080,7 +6457,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         decidePolicyFor navigationResponse: WKNavigationResponse,
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
-        guard navigationResponse.isForMainFrame,
+        guard webView === self.webView,
+              navigationResponse.isForMainFrame,
               navigationResponse.canShowMIMEType,
               let urlStr = navigationResponse.response.url?.absoluteString,
               (urlStr == "about:blank" || urlStr.hasPrefix("about:blank#")) else {
@@ -5234,6 +6612,8 @@ private struct BeaverAppTestHooks {
     var pythonRunner: ((Int64, String, Data, TimeInterval) -> [String: Any])?
     var pythonEnvOverride: [String: String]?
     var onSendReply: (([String: Any]) -> Void)?
+    var onBotCommandJSON: ((String) -> Void)?
+    var onBotSyncJSON: ((String) -> Void)?
     var nowUptime: (() -> TimeInterval)?
     var webQuitTimeout: TimeInterval = 2.0
     var hungCancelDelay: TimeInterval = 1.5

@@ -43,6 +43,7 @@ REQUIRED_FILES = (
     "core/panel.py",
     "core/legion.py",
     "core/rules.json",
+    "bot-quick.html", "core/bot_session.py", "core/bot_roster.py", "core/bot_discuss.py", "core/bot_handoff.py",
     "runtime/LICENSE.txt",
     "WebView2-LICENSE.txt",
     "WebView2-NOTICE.txt",

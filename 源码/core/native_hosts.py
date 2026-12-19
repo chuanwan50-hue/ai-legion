@@ -44,6 +44,7 @@ CLIENT_NAMES: dict[str, str] = {cid: name for cid, name, _ in CLIENT_SPECS}
 CLIENT_MODES: dict[str, str] = {cid: mode for cid, _, mode in CLIENT_SPECS}
 CLIENT_IDS: frozenset[str] = frozenset(CLIENT_NAMES)
 NATIVE_SUPPORTED: frozenset[str] = frozenset({"codex", "codebuddy", "qwen", "claude"})
+CHAT_LEADS: frozenset[str] = frozenset({"codex", "claude"})
 PANEL_KIND_BOUND: frozenset[str] = frozenset({"codex", "codebuddy", "claude"})
 KIND_LABELS: dict[str, str] = {
     "codex": "Codex",
@@ -410,6 +411,20 @@ def build_instructions(
     )
 
 
+def _host_team(d: dict[str, Any], host: str) -> dict[str, Any]:
+    """Use the adopted host's lead role only in this request's routing copy."""
+    t = _panel.active_team(d)
+    check(isinstance(t, dict) and t.get("r", [-1])[0] >= 0, "请先采用分工")
+    if host in CHAT_LEADS:
+        check(host in t["kinds"], "当前宿主未加入分工")
+        i = t["kinds"].index(host)
+        check(t["enabled"][i] and t["roles"][i][0], f"请先启用 {CLIENT_NAMES[host]} 的主导资格并采用分工")
+        # choose() excludes the lead from all slots, including pinned reviews.
+        # Keep the adopted order and solo setting, never promote a helper.
+        t["r"][0] = i
+    return t
+
+
 def _prepare(d: dict[str, Any], a: dict[str, Any]) -> tuple[dict[str, Any], str, str, dict[str, Any]]:
     client = a.get("client")
     check(isinstance(client, str) and client in CLIENT_IDS, "客户端标识无效")
@@ -425,8 +440,7 @@ def _prepare(d: dict[str, Any], a: dict[str, Any]) -> tuple[dict[str, Any], str,
     if "rev" in a and a["rev"] is not None:
         check(type(a["rev"]) is int and a["rev"] == d["rev"], "分工版本已变，请刷新后重试")
 
-    t = _panel.active_team(d)
-    check(isinstance(t, dict) and t.get("r", [-1])[0] >= 0, "请先采用分工")
+    t = _host_team(d, client)
     check(t.get("old") == 0, "已有原工具分工，无法排除重复发送，请先改为只用工坊")
     if client == "codex":
         check(
@@ -484,6 +498,9 @@ def _prepare(d: dict[str, Any], a: dict[str, Any]) -> tuple[dict[str, Any], str,
         flags = [bool(x and y) for x, y in zip(t["flags"], req_flags, strict=True)]
 
     raw_conns = a.get("connections")
+    if "channel_ids" in a:
+        import extension_bridge
+        raw_conns = extension_bridge.assigned(L.home(), t, a["channel_ids"])
     check(isinstance(raw_conns, dict) and bool(raw_conns), "请至少提供一个已启用的帮手渠道")
     conns: dict[str, dict[str, Any]] = {}
     origin_groups: dict[tuple[str, str, int], list[str]] = {}
@@ -519,9 +536,14 @@ def _prepare(d: dict[str, Any], a: dict[str, Any]) -> tuple[dict[str, Any], str,
             ),
             "渠道型号与档位无效",
         )
+        # One local execution-only provider may offer several known families.
+        families = {_model_family(m) for m in models}
+        mixed = (fam == "unknown" and len(families) > 1 and all(families)
+                 and client == "codex" and url.startswith("http://127.0.0.1:")
+                 and t["roles"][k_idx][1] and not t["roles"][k_idx][2])
         for m in models:
             mf = _model_family(m) or "unknown"
-            check(mf == "unknown" or mf == fam, f"型号 {m} 与家族 {fam} 不符")
+            check(mixed or mf == "unknown" or mf == fam, f"型号 {m} 与家族 {fam} 不符")
         conn = {
             "url": url,
             "source": raw_c["source"],
@@ -567,6 +589,8 @@ def _prepare(d: dict[str, Any], a: dict[str, Any]) -> tuple[dict[str, Any], str,
     }
     checked = validated(copy.deepcopy(spec))
     checked.pop("expires")
+    if "channel_ids" in a:
+        checked["channel_ids"] = list(a["channel_ids"])
 
     book = _panel.read_book(d)
     eff_flags = list(flags)
@@ -733,7 +757,8 @@ def authorized(d: dict[str, Any], x: dict[str, Any]) -> tuple[dict[str, Any], di
     host = x.get("host")
     check(isinstance(host, str) and host in NATIVE_SUPPORTED, "不支持的宿主客户端")
     grant_id = x.get("grant")
-    check(isinstance(grant_id, str) and _GRANT_ID_RE.fullmatch(grant_id) is not None, "工坊已暂停、撤权或过期")
+    check(isinstance(grant_id, str) and _GRANT_ID_RE.fullmatch(grant_id) is not None
+          and grant_id.startswith(f"nh-{host}-"), "工坊已暂停、撤权或过期")
     grants = d.get("nativeGrants")
     check(isinstance(grants, dict), "工坊已暂停、撤权或过期")
     g = grants.get(host)
@@ -766,8 +791,7 @@ def authorized(d: dict[str, Any], x: dict[str, Any]) -> tuple[dict[str, Any], di
     check(isinstance(p, dict) and p.get("identity") == identity(Path(proj)), "项目未登记或已变更")
     check(p.get("scope") in ("marked", "all") and type(p.get("handoff")) is bool, "项目权限记录异常")
 
-    t = _panel.active_team(d)
-    check(isinstance(t, dict) and t.get("r", [-1])[0] >= 0, "请先采用分工")
+    t = _host_team(d, host)
     check(t.get("old") == 0 and g.get("old") == "none", "已有原工具分工，拒绝重复发送，请先改为只用工坊")
     if host == "codex":
         check(
