@@ -1,4 +1,4 @@
-"""Legion Open: JSON in, JSON out. The SQLite lock never spans inference."""
+"""河狸工坊：JSON in, JSON out. The SQLite lock never spans inference."""
 
 import argparse, contextlib, contextvars, hashlib, json, os, re, sqlite3, sys, threading, time, uuid
 from pathlib import Path

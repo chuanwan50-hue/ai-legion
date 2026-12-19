@@ -234,10 +234,10 @@ def main():
         for suffix in ('','-journal','-wal','-shm'):
             p=root/('legion.sqlite3'+suffix)
             require(not p.is_symlink() and (not p.exists() or (p.is_file() and p.stat().st_nlink==1)),'隔离数据库路径异常，请检查工坊数据目录并保留原文件')
-        if sys.platform=='darwin' and a.get('op')=='state':
+        if (sys.platform=='darwin' or os.name=='nt') and a.get('op')=='state':
             # An unchanged SQLite row can be read successfully even in a read-only store.
             db=root/'legion.sqlite3'
-            require(os.access(root,os.W_OK|os.X_OK) and (not db.exists() or os.access(db,os.W_OK)),
+            require(os.access(root,os.W_OK) and (not db.exists() or os.access(db,os.W_OK)),
                     '工坊数据目录或数据库只读，请检查原数据的写入权限后重新读取')
         with L.use_home(root):data=process(a)
         answer=dict(id=rid,ok=True,data=data)

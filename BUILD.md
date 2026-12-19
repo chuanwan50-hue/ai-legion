@@ -1,4 +1,4 @@
-# 从源码构建（Mac 0.1.16，Windows 0.1.15）
+# 从源码构建（Mac、Windows 0.1.17）
 
 桌面壳在 `源码/mac` 和 `源码/windows`，共用 `源码/panel.html`、`源码/core` 与 `源码/assets`。Mac 的离线实操还用到 `原窗套件`。旧版实现和配套构建脚本可从 [0.1.10 的历史提交](https://github.com/chuanwan50-hue/beaver-workshop/tree/81ced8f01dfc4b56679a0134eee03ebe880eb1ae) 取回。
 
@@ -19,7 +19,7 @@ codesign --verify --strict --deep 构建/Mac/河狸工坊.app
 
 ## Windows x64
 
-复现本次沿用的 Windows 0.1.15 正式包时请使用 v0.1.15 标签的源码和构建说明。本次仅发布 Mac 更新。
+可用 Python 3.12 运行 `python3.12 -B -m unittest 验证/test_windows_discovery.py` 验证入口选择。跨平台模拟不代表 Windows 真机验收。
 
 安装 .NET 10 SDK 和 Python 3.12。将 0.1.14 Windows 压缩包解开，环境变量指向含 runtime、WebView2 及相关许可的目录。首次构建需能取得工程文件指定的软件包。PowerShell 示例
 

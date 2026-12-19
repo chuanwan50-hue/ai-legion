@@ -25,7 +25,12 @@ internal static class Program
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new MainForm());
+        try { Application.Run(new MainForm()); }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException)
+        {
+            MessageBox.Show("无法访问工坊数据。请保留原数据，检查目录权限后重试。\n" + e.Message,
+                "河狸工坊", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 }
 
@@ -90,10 +95,28 @@ internal sealed class MainForm : Form
     private bool _pendingBotSync;
     private string? _lastBotStateJson;
 
+    private static string ResolveDataDirectory(string appDir)
+    {
+        var previous = Path.Combine(appDir, "工坊数据");
+        try
+        {
+            var attrs = File.GetAttributes(previous);
+            if ((attrs & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                throw new IOException("原工坊数据路径是文件或链接，不能用作数据目录。");
+            return previous;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!Path.IsPathFullyQualified(local)) throw new IOException("未找到当前用户的本地应用数据目录。");
+            return Path.Combine(local, "河狸工坊", "工坊数据");
+        }
+    }
+
     public MainForm()
     {
         _baseDir = Path.GetFullPath(AppContext.BaseDirectory);
-        _dataDir = Path.GetFullPath(Path.Combine(_baseDir, "工坊数据"));
+        _dataDir = ResolveDataDirectory(_baseDir);
         _webViewDir = Path.Combine(_dataDir, "WebView");
         _panelHtmlPath = Path.Combine(_baseDir, "panel.html");
         _botQuickHtmlPath = Path.Combine(_baseDir, "bot-quick.html");
@@ -236,6 +259,8 @@ internal sealed class MainForm : Form
         if (_webViewEnvTask is null || _webViewEnvTask.IsFaulted || _webViewEnvTask.IsCanceled)
         {
             Directory.CreateDirectory(_dataDir);
+            if ((File.GetAttributes(_dataDir) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("工坊数据目录为链接，请检查原始目录。");
             Directory.CreateDirectory(_webViewDir);
             _webViewEnvTask = CoreWebView2Environment.CreateAsync(null, _webViewDir, new CoreWebView2EnvironmentOptions());
         }
@@ -318,7 +343,9 @@ internal sealed class MainForm : Form
         {
             _webFailed = true;
             if (!_exiting && !IsDisposed)
-                MessageBox.Show($"界面初始化失败：{ex.Message}", Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(ex is UnauthorizedAccessException or IOException
+                    ? $"无法读写工坊数据，请保留原文件并检查目录权限。\n{_dataDir}\n{ex.Message}"
+                    : $"界面初始化失败，请检查 WebView2 和安装文件。\n{ex.Message}", Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -989,18 +1016,7 @@ internal sealed class MainForm : Form
                         rid.TryGetInt64(out long rv) && rv == id)
                         return stdout;
 
-                    using var ms = new MemoryStream();
-                    using (var w = new Utf8JsonWriter(ms))
-                    {
-                        w.WriteStartObject();
-                        w.WriteNumber("id", id);
-                        foreach (var prop in root.EnumerateObject())
-                        {
-                            if (!prop.NameEquals("id")) prop.WriteTo(w);
-                        }
-                        w.WriteEndObject();
-                    }
-                    return Encoding.UTF8.GetString(ms.ToArray());
+                    return BuildError(id, "本地回执无法对应本次操作，请先核对记录，勿重复提交。");
                 }
             }
             catch (JsonException) { }

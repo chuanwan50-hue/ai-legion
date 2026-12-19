@@ -6,11 +6,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/download/v0.1.16/Beaver-Workshop-0.1.16-Mac.zip"><img src="docs/home/mac.png" height="40" alt="下载 Mac 版 0.1.16"></a>&nbsp;&nbsp;
-  <a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/download/v0.1.15/Beaver-Workshop-0.1.15-Windows-x64.zip"><img src="docs/home/windows.png" height="40" alt="下载 Windows 版 0.1.15"></a>
+  <a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/download/v0.1.17/Beaver-Workshop-0.1.17-Mac.zip"><img src="docs/home/mac.png" height="40" alt="下载 Mac 版 0.1.17"></a>&nbsp;&nbsp;
+  <a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/download/v0.1.17/Beaver-Workshop-0.1.17-Windows-x64.zip"><img src="docs/home/windows.png" height="40" alt="下载 Windows 版 0.1.17"></a>
 </p>
 
-<p align="center">Mac 0.1.16 · Windows 0.1.15　·　<a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/tag/v0.1.16">版本说明和校验值</a>　·　<a href="GUIDE.md">使用指南</a>　·　<a href="BUILD.md">源码构建</a></p>
+<p align="center">Mac · Windows 0.1.17　·　<a href="https://github.com/chuanwan50-hue/beaver-workshop/releases/tag/v0.1.17">版本说明和校验值</a>　·　<a href="GUIDE.md">使用指南</a>　·　<a href="BUILD.md">源码构建</a></p>
 
 ## 让几个 AI 在同一个聊天里分工
 
@@ -23,10 +23,10 @@
 ## 第一次使用
 
 - **Mac** 适用 Apple 芯片和 macOS 14 以上。完整解压后将应用放入自己的“应用程序”文件夹。应用仅本机签名，未公证。首次遇到系统拦截，先看[安装、校验和单独授权步骤](GUIDE.md)。可先点概览中的“原聊天离线实操”，用模拟角色体验派单、核对和查原答。
-- **Windows** 适用 Windows 10 / 11 x64，需 WebView2。完整解压到独立目录，打开 BeaverWorkshop.exe。已交叉编译并完成静态核对，尚未通过 Windows 真机验收。可先运行“Windows本机自检.cmd”。
-- **从旧版升级** 请保留旧程序和数据，解压到新文件夹。旧版接入不会自动迁移。需要继续使用上版流程时，可从[历史版本](https://github.com/chuanwan50-hue/beaver-workshop/releases/tag/v0.1.14)下载。
+- **Windows** 适用 Windows 10 / 11 x64，需 WebView2。完整解压到独立目录，打开 BeaverWorkshop.exe。已交叉编译并完成离线逻辑自检，尚未通过 Windows 真机验收。可先运行“Windows本机自检.cmd”。
+- **从旧版升级** 请先退出并备份旧程序和数据。若原程序旁有“工坊数据”，在原位置更新程序并保留该文件夹。不要直接覆盖整个文件夹。升级后核对接入和授权。需要继续使用上版流程时，可从[历史版本](https://github.com/chuanwan50-hue/beaver-workshop/releases/tag/v0.1.14)下载。
 
-## Mac 0.1.16 更新
+## 0.1.17 更新
 
 新装时数据保存在当前用户目录，原地升级优先沿用应用旁的旧数据。改进本机入口识别，处理历史记录异常，解决首启读写失败时显示“本地回执编号不匹配”的问题。
 

@@ -69,6 +69,8 @@ FICTIONAL_TEAM = {
     "order": [1],
     "review": -1,
     "term": 0,
+    "until": 0,
+    "previous": [],
     "old": 0,
     "audits": [0, 0, 0, 1],
     "flags": [False, False, False, False, False, False],
@@ -367,8 +369,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("positional_app_dir", nargs="?", help="可选：程序包目录（支持拖放目录到 .cmd）")
     parser.add_argument("--app-dir", help="显式指定程序包目录")
     parser.add_argument("--data-dir", help="显式指定空库测试目录（若已含数据库文件将直接拒绝退出）")
-    parser.add_argument("--out-dir", help="验收结果输出目录（默认：脚本所在目录）")
-    parser.add_argument("--work-dir", help="临时隔离运行目录所在父目录（默认：脚本所在目录）")
+    parser.add_argument("--out-dir", help="验收结果输出目录（默认：当前用户的河狸工坊自检目录）")
+    parser.add_argument("--work-dir", help="临时隔离运行目录所在父目录（默认：当前用户的河狸工坊自检目录）")
     parser.add_argument(
         "--python-override",
         help="仅用于非 Windows 宿主机校验脚本逻辑；默认严格使用包内 runtime/python.exe",
@@ -379,7 +381,9 @@ def main(argv: list[str] | None = None) -> int:
     script_path = Path(__file__).resolve()
     script_dir = script_path.parent
     stamp = f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{secrets.token_hex(2)}"
-    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else script_dir
+    local = os.environ.get("LOCALAPPDATA", "")
+    default_out = Path(local) / "河狸工坊" / "自检" if os.name == "nt" and Path(local).is_absolute() else script_dir
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else default_out
     work_parent = Path(args.work_dir).expanduser().resolve() if args.work_dir else out_dir
 
     checks: list[dict[str, Any]] = []

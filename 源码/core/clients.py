@@ -51,6 +51,10 @@ def paths():
         home / "AppData/Roaming/npm",
         home / "AppData/Local/Microsoft/WindowsApps",
         home / "AppData/Local/Programs/Antigravity/bin",
+        home / "AppData/Local/Programs/Claude",
+        home / ".opencode/bin",
+        home / ".volta/bin",
+        home / "scoop/shims",
     ]
 
 
@@ -210,9 +214,10 @@ def search(kind):
     if WIN:
         for raw in clean_dirs:
             d = Path(raw)
-            candidates.extend(d / (kind + ext) for ext in (".exe", ".cmd"))
+            # Command scripts are not executable by this bridge. Keep looking for a real executable.
+            candidates.append(d / (kind + ".exe"))
     candidates.extend(
-        d / (kind + ext) for d in paths() for ext in ([".exe", ".cmd"] if WIN else [""])
+        d / (kind + ext) for d in paths() for ext in ([".exe"] if WIN else [""])
     )
     for p in candidates:
         try:
