@@ -3691,7 +3691,10 @@ private final class BotQuickPanel: NSPanel, WKScriptMessageHandler, WKNavigation
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate,
     WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate
 {
-    private let isSelfTest = CommandLine.arguments.dropFirst().contains("--self-test")
+    private let isolatedTest = CommandLine.arguments.dropFirst().contains("--self-test")
+    private let checkStartup = CommandLine.arguments.dropFirst().contains("--check-startup")
+    private var isSelfTest: Bool { isolatedTest || checkStartup }
+    private var startupTools: [String] = []
     private let bridgeQueue = DispatchQueue(label: "beaver.workshop.python.bridge", qos: .userInitiated)
     private let ioQueue = DispatchQueue(label: "beaver.workshop.python.io", qos: .userInitiated, attributes: .concurrent)
     private let processLock = NSLock()
@@ -3751,9 +3754,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var selfTestFinished = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if checkStartup && isolatedTest {
+            finishSelfTest(success: false, message: "--check-startup 不能与 --self-test 合用")
+            return
+        }
         resourceURL = Bundle.main.resourceURL?.standardizedFileURL
         dataDirURL = resolveDataDirectoryURL()
-        try? FileManager.default.createDirectory(at: dataDirURL, withIntermediateDirectories: true)
 
         if isSelfTest {
             NSApp.setActivationPolicy(.accessory)
@@ -3900,8 +3906,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             siblingRoot = Bundle.main.executableURL?.standardizedFileURL.deletingLastPathComponent()
                 ?? bundleURL
         }
-        let folderName = isSelfTest ? "自测数据" : "工坊数据"
-        return siblingRoot.appendingPathComponent(folderName, isDirectory: true).standardizedFileURL
+        if isolatedTest {
+            return siblingRoot.appendingPathComponent("自测数据", isDirectory: true)
+        }
+
+        // Keep an existing portable workspace. Only a missing directory means
+        // a fresh install. Never hide an inaccessible workspace with an empty one.
+        let legacy = siblingRoot.appendingPathComponent("工坊数据", isDirectory: true)
+        var entry = stat()
+        if lstat(legacy.path, &entry) == 0 || errno != ENOENT {
+            return legacy
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/河狸工坊/工坊数据", isDirectory: true)
     }
 
     private func setupMainMenu() {
@@ -5023,6 +5040,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             return
         }
 
+        // Installation checks only load the real home page, never run the
+        // mutating smoke suite or launch background Bot operations on this store.
+        if checkStartup && op != "state" { return }
         enqueueBridgeRequest(requestId: requestId, op: op, rawData: rawData)
     }
 
@@ -5045,6 +5065,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                 return
             }
             let reply = self.runPythonBridge(requestId: requestId, op: op, rawJSONData: rawData, timeout: timeout)
+            if self.checkStartup, extractBool(reply["ok"]) != true {
+                let message = (reply["error"] as? String) ?? "读取工坊数据失败"
+                DispatchQueue.main.async { self.finishSelfTest(success: false, message: message) }
+                return
+            }
+            if self.checkStartup, let data = reply["data"] as? [String: Any],
+               let tools = data["available"] as? [String] {
+                DispatchQueue.main.async { self.startupTools = tools }
+            }
             self.sendReply(reply)
         }
     }
@@ -5089,6 +5118,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                     pendingAction = nil
                     callNativeAction(pending)
                 }
+            } else if checkStartup {
+                let names = startupTools.isEmpty ? "未找到" : startupTools.joined(separator: "、")
+                finishSelfTest(success: true, message: "首页已读取 · " + dataDirURL.path + " · 本机入口：" + names + "（登录和调用未验证）")
             } else {
                 startSelfTestChecksIfNeeded()
             }
@@ -5279,6 +5311,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             "BEAVER_OC_CONFIG": NSHomeDirectory() + "/.config/opencode",
         ]
         #endif
+
+        if !isolatedTest {
+            proc.environment?["BEAVER_CLIENT_HOME"] = NSHomeDirectory()
+        }
 
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()

@@ -1,5 +1,5 @@
 """Local-only desktop operations. Only an explicit quota request may launch the local usage command."""
-import os,sys,json,time,datetime,hashlib,copy,re,math
+import os,sys,json,time,datetime,hashlib,copy,re,math,sqlite3,errno
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
@@ -125,9 +125,10 @@ def state(d,found):
     if draft:
         draft.setdefault('previous',[])
         draft.setdefault('until',0)
-    return dict(coverage=bool(d.get("coverageHints")),extras=extension_bridge.summary(L.home()),quota=quota_view(d),connection=connection(d),offlineDemo=desktop_link.available(),rev=d['rev'],seq=d.get('panelSeq',0),paused=d['paused'],available=list(found),groups=cfg['groups'],
+    extras=extension_bridge.summary(L.home())
+    return dict(coverage=bool(d.get("coverageHints")),extras=extras,quota=quota_view(d),connection=connection(d),offlineDemo=desktop_link.available(),rev=d['rev'],seq=d.get('panelSeq',0),paused=d['paused'],available=list(found),groups=cfg['groups'],
                 active=active,draft=draft,book=read_book(d),digest=view['sha256'],expiry=d.get('panelExpiry',''),
-                jobs=beaver_view.project(L.home())+desktop_link.jobs(L.home())+job_view.project(d),until=d.get('until',0),updated=datetime.datetime.now().strftime('%H:%M:%S'))
+                jobs=beaver_view.project(L.home())+desktop_link.jobs(L.home(),extras['alerts'])+job_view.project(d),until=d.get('until',0),updated=datetime.datetime.now().strftime('%H:%M:%S'))
 def process(a):
     op=a.get('op')
     if op=='bot':
@@ -219,17 +220,45 @@ def process(a):
 def main():
     rid=0
     try:
-        root=Path(os.environ['BEAVER_DATA'])
-        require(root.is_absolute() and not root.is_symlink() and root.name in ('工坊数据','自测数据'),'未指定隔离工作区')
-        root.mkdir(mode=0o700,parents=True,exist_ok=True)
-        for suffix in ('','-journal','-wal','-shm'):
-            p=root/('legion.sqlite3'+suffix)
-            require(not p.is_symlink() and (not p.exists() or (p.is_file() and p.stat().st_nlink==1)),'隔离数据库路径异常')
         raw=sys.stdin.buffer.read(524289);require(len(raw)<=524288,'输入过大')
         a=json.loads(raw.decode('utf-8-sig'));rid=a.get('id',0);require(type(rid)==int)
+        root=Path(os.environ['BEAVER_DATA'])
+        require(root.is_absolute() and root.name in ('工坊数据','自测数据'),'未指定隔离工作区')
+        require(not root.is_symlink() and not root.parent.is_symlink(),'工坊数据路径包含符号链接，请使用原始文件夹')
+        try:
+            root.mkdir(mode=0o700,parents=True,exist_ok=True)
+        except (FileExistsError,NotADirectoryError):
+            raise ValueError('工坊数据目录被同名文件占用，请保留原文件并检查安装位置')
+        if sys.platform=='darwin':
+            require(root.stat().st_uid==os.getuid(),'工坊数据属于其他用户，请使用自己的数据目录')
+        for suffix in ('','-journal','-wal','-shm'):
+            p=root/('legion.sqlite3'+suffix)
+            require(not p.is_symlink() and (not p.exists() or (p.is_file() and p.stat().st_nlink==1)),'隔离数据库路径异常，请检查工坊数据目录并保留原文件')
+        if sys.platform=='darwin' and a.get('op')=='state':
+            # An unchanged SQLite row can be read successfully even in a read-only store.
+            db=root/'legion.sqlite3'
+            require(os.access(root,os.W_OK|os.X_OK) and (not db.exists() or os.access(db,os.W_OK)),
+                    '工坊数据目录或数据库只读，请检查原数据的写入权限后重新读取')
         with L.use_home(root):data=process(a)
         answer=dict(id=rid,ok=True,data=data)
+    except json.JSONDecodeError:
+        answer=dict(id=rid,ok=False,error='请求或本地记录格式异常，请保留原数据并检查备份')
     except ValueError as e:answer=dict(id=rid,ok=False,error=str(e)[:250])
+    except sqlite3.OperationalError as e:
+        code=getattr(e,'sqlite_errorcode',0) & 255
+        message={sqlite3.SQLITE_READONLY:'工坊数据库只读，请检查原数据目录的写入权限',
+                 sqlite3.SQLITE_CANTOPEN:'无法打开工坊数据库，请检查原数据目录的读写权限',
+                 sqlite3.SQLITE_FULL:'存储空间不足，请腾出空间后重新读取',
+                 sqlite3.SQLITE_BUSY:'工坊数据库正被占用，请稍后重新读取'}.get(code,'数据库操作未完成，请保留原数据并检查目录')
+        answer=dict(id=rid,ok=False,error=message)
+    except sqlite3.DatabaseError:
+        answer=dict(id=rid,ok=False,error='工坊数据库异常，请保留原文件并检查备份，不要删除数据或重复安装')
+    except OSError as e:
+        message='本地读写未完成 · '+type(e).__name__
+        if e.errno in (errno.EROFS,errno.EACCES,errno.EPERM):
+            message='无法写入工坊数据，请检查数据目录的读写权限后重新读取'
+        elif e.errno==errno.ENOSPC:message='存储空间不足，请腾出空间后重新读取'
+        answer=dict(id=rid,ok=False,error=message)
     except Exception as e:answer=dict(id=rid,ok=False,error='本地读写未完成 · '+type(e).__name__)
     sys.stdout.buffer.write(json.dumps(answer,ensure_ascii=False,separators=(',',':')).encode('utf8'))
 if __name__=='__main__':main()

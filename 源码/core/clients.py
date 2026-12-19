@@ -24,6 +24,22 @@ CHAT_WAIT = WORK_HEAVY + WORK_EXTENSION * WORK_MAX_EXTENSIONS + 600
 
 def paths():
     home = Path.home()
+    if sys.platform == "darwin":
+        # The panel isolates HOME. Search actual installation paths without
+        # redirecting config, credentials, or the workspace to the user home.
+        raw = os.environ.get("BEAVER_CLIENT_HOME", "")
+        if raw and Path(raw).is_absolute() and ".." not in Path(raw).parts:
+            home = Path(raw)
+        return [
+            home / ".local/bin", home / "bin", home / ".antigravity/antigravity/bin",
+            Path("/opt/homebrew/bin"), Path("/usr/local/bin"),
+            home / ".claude/local", home / ".npm-global/bin", home / ".nvm/current/bin",
+            home / ".volta/bin", home / ".opencode/bin",
+            *(base / rel for base in (home / "Applications", Path("/Applications"))
+              for rel in ("ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS",
+                          "ChatGPT.app/Contents/Resources/codex-cli/bin",
+                          "Codex.app/Contents/Resources")),
+        ]
     return [
         home / ".local/bin",
         home / "bin",

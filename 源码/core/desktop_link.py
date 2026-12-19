@@ -4,23 +4,36 @@ from pathlib import Path
 import job_view
 KIT=Path(__file__).resolve().parents[1]/'原窗套件'
 def available():return sys.platform=='darwin' and (KIT/'宿主/bin/opencode').is_file()
-def jobs(home):
+def jobs(home,alerts=None):
     folder=home/'运行'
     if not folder.is_dir() or folder.is_symlink():return []
     result=[]
-    for r in sorted(folder.iterdir(),key=lambda p:p.stat().st_mtime_ns,reverse=True):
-        if not re.fullmatch(r'(?:duo|realA|realB|solo)-[a-f0-9]{9}',r.name):continue
-        db=r/'workshop/legion.sqlite3'
-        if db.resolve()!=db or not db.is_file() or db.stat().st_nlink!=1:continue
-        with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=2)) as con:
-            row=con.execute('select body from team where id=1').fetchone()
-        if not row:continue
-        doc=json.loads(row[0])
-        if doc.get('isolatedOpenCode',{}).get('root')!=str(r):continue
-        for item in job_view.project(doc):
-            item.update(title=('本机双模拟' if not r.name.startswith('real') else '受控实测')+' · 核稿',canCancel=False)
-            result.append(item)
-    return result
+    skipped=False
+    try:
+        runs=[r for r in folder.iterdir() if re.fullmatch(r'(?:duo|realA|realB|solo)-[a-f0-9]{9}',r.name)]
+    except OSError:
+        runs=[]
+        skipped=True
+    for r in runs:
+        try:
+            if r.is_symlink() or not r.is_dir():continue
+            db=r/'workshop/legion.sqlite3'
+            if db.resolve()!=db or not db.is_file() or db.stat().st_nlink!=1:continue
+            with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=2)) as con:
+                row=con.execute('select body from team where id=1').fetchone()
+            if not row:continue
+            doc=json.loads(row[0])
+            meta=doc.get('isolatedOpenCode') if isinstance(doc,dict) else None
+            if not isinstance(meta,dict) or meta.get('root')!=str(r):continue
+            items=job_view.project(doc)
+            for item in items:
+                item.update(title=('本机双模拟' if not r.name.startswith('real') else '受控实测')+' · 核稿',canCancel=False)
+            result.append((r.stat().st_mtime_ns,items))
+        except (OSError,sqlite3.Error,ValueError,TypeError,RuntimeError):
+            skipped=True
+    if skipped and alerts is not None:alerts.append('部分独立运行记录无法读取，原文件已保留。请核对原任务后再决定是否重试。')
+    result.sort(key=lambda pair:pair[0],reverse=True)
+    return [item for _,items in result for item in items]
 def demo(home):
     if not available():raise ValueError('此包未安装 Mac 原聊天组件')
     import fcntl
